@@ -507,7 +507,7 @@ static __global__ void quantize_mmq_q8_1(
     }
 
     float sum;
-    if (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
+    if (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4 && ds_layout != MMQ_Q8_1_DS_LAYOUT_BS4) {
         sum = xi.x + xi.y + xi.z + xi.w;
 
         // Calculate sums across vals_per_sum/4 threads.
@@ -517,13 +517,29 @@ static __global__ void quantize_mmq_q8_1(
         }
     }
 
-    const float d_inv = 127.0f / amax;
+    float d_inv = 127.0f / amax;
+    [[maybe_unused]] uint32_t bs = 0;
+    if constexpr (ds_layout == MMQ_Q8_1_DS_LAYOUT_BS4) {
+        // round the scale up to bf16 first, so that |q| <= 127
+        const float d0 = amax / 127.0f;
+        bs = (*(const uint32_t *) &d0 + 0xFFFFu) & 0xFFFF0000u;
+        d_inv = amax > 0.0f ? 1.0f / *(const float *) &bs : 0.0f;
+    }
     char4 q;
     q.x = roundf(xi.x*d_inv);
     q.y = roundf(xi.y*d_inv);
     q.z = roundf(xi.z*d_inv);
     q.w = roundf(xi.w*d_inv);
     const float d = 1.0f / d_inv;
+
+    if constexpr (ds_layout == MMQ_Q8_1_DS_LAYOUT_BS4) {
+        int sumq = (int) q.x + (int) q.y + (int) q.z + (int) q.w;
+#pragma unroll
+        for (int offset = vals_per_sum/8; offset > 0; offset >>= 1) {
+            sumq += __shfl_xor_sync(0xFFFFFFFF, sumq, offset, WARP_SIZE);
+        }
+        bs |= (uint32_t) (uint16_t) (int16_t) sumq;
+    }
 
     // write the block once (normal) or to each of the token's compact rows (scatter)
     const int nwrite = scatter ? n_expert_used : 1;
@@ -552,6 +568,8 @@ static __global__ void quantize_mmq_q8_1(
         } else if (iqs % 32 == 0) {
             if (ds_layout == MMQ_Q8_1_DS_LAYOUT_DS4) {
                 y[ib].ds4[iqs/32] = make_half2(d, sum);
+            } else if (ds_layout == MMQ_Q8_1_DS_LAYOUT_BS4) {
+                y[ib].bs4[iqs/32] = bs;
             } else {
                 y[ib].d4[iqs/32]  = d;
             }
@@ -601,6 +619,10 @@ void quantize_mmq_q8_1_cuda(
             quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_DS4, false>
                 <<<num_blocks, block_size, 0, stream>>>(x, ids, vy, ne00, s01, s02, s03, ne0, ne1, ne2, /*n_expert_used=*/0);
             break;
+        case MMQ_Q8_1_DS_LAYOUT_BS4:
+            quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_BS4, false>
+                <<<num_blocks, block_size, 0, stream>>>(x, ids, vy, ne00, s01, s02, s03, ne0, ne1, ne2, /*n_expert_used=*/0);
+            break;
         case MMQ_Q8_1_DS_LAYOUT_D2S6:
             quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_D2S6, false>
                 <<<num_blocks, block_size, 0, stream>>>(x, ids, vy, ne00, s01, s02, s03, ne0, ne1, ne2, /*n_expert_used=*/0);
@@ -629,6 +651,10 @@ void quantize_scatter_mmq_q8_1_cuda(
             break;
         case MMQ_Q8_1_DS_LAYOUT_DS4:
             quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_DS4, true><<<num_blocks, block_size, 0, stream>>>(
+                x, ids_src1_inv, vy, ne00, /*s01=*/0, /*s02=*/stride_token, /*s03=*/0, ne0, /*ne1=*/(int) nrows_dst, /*ne2=*/1, n_expert_used);
+            break;
+        case MMQ_Q8_1_DS_LAYOUT_BS4:
+            quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_BS4, true><<<num_blocks, block_size, 0, stream>>>(
                 x, ids_src1_inv, vy, ne00, /*s01=*/0, /*s02=*/stride_token, /*s03=*/0, ne0, /*ne1=*/(int) nrows_dst, /*ne2=*/1, n_expert_used);
             break;
         case MMQ_Q8_1_DS_LAYOUT_D2S6:

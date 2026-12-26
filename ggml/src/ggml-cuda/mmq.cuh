@@ -19,6 +19,7 @@ enum mmq_q8_1_ds_layout {
     MMQ_Q8_1_DS_LAYOUT_D4,
     MMQ_Q8_1_DS_LAYOUT_DS4,
     MMQ_Q8_1_DS_LAYOUT_D2S6,
+    MMQ_Q8_1_DS_LAYOUT_BS4,
 };
 
 static constexpr int QK8_1_MMQ  = 4*QK8_1;
@@ -41,6 +42,8 @@ struct block_q8_1_mmq {
         half2 ds4[4];   // 1 16 bit scale + 1 16 bit partial sum per 32 values, stored as d0,s0,d1,s1,d2,s2,d3,s3
         half  d2s6[8];  // 1 16 bit scale per 64 values + 1 16 bit partial sum per 16 values for the first 96 values,
                         //     stored as d0,d1,s1,s2,s3,s4,s5
+        uint32_t bs4[4]; // bf16 scale (high bits) + int16 sum of the quantized values (low bits) per 32 values,
+                         //     for scales beyond the half range [TAG_GGML_PREC]
     };
     int8_t qs[QK8_1_MMQ];
 };
@@ -80,8 +83,9 @@ static mmq_q8_1_ds_layout mmq_get_q8_1_ds_layout(const ggml_type type_x) {
         case GGML_TYPE_Q3_K:
             return MMQ_Q8_1_DS_LAYOUT_D4;
         case GGML_TYPE_Q4_K:
-        case GGML_TYPE_Q5_K:
             return MMQ_Q8_1_DS_LAYOUT_DS4;
+        case GGML_TYPE_Q5_K:
+            return MMQ_Q8_1_DS_LAYOUT_BS4;
         case GGML_TYPE_Q6_K:
         case GGML_TYPE_IQ2_XXS:
         case GGML_TYPE_IQ2_XS:

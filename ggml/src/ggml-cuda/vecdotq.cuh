@@ -592,6 +592,14 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1_impl_vmmq(
     return dm5f.x*sumf_d - dm5f.y*sumf_m;
 }
 
+// decode one entry of MMQ_Q8_1_DS_LAYOUT_BS4 to (scale, sum)
+static __device__ __forceinline__ float2 q8_1_mmq_get_bs(const half2 & ds) {
+    const uint32_t bits = *(const uint32_t *) &ds;
+    const uint32_t db   = bits & 0xFFFF0000u;
+    const float    d    = *(const float *) &db;
+    return make_float2(d, d*(float) (int16_t) (bits & 0xFFFFu));
+}
+
 // contiguous v/x + u/y values
 static __device__ __forceinline__ float vec_dot_q5_K_q8_1_impl_mmq(
     const int * __restrict__ v, const int * __restrict__ u, const uint8_t * __restrict__ sc,
@@ -609,7 +617,7 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1_impl_mmq(
             sumi_d = ggml_cuda_dp4a(v[i*QI8_1 + j], u[i*QI8_1 + j], sumi_d); // SIMD dot product
         }
 
-        const float2 ds8f = __half22float2(ds8[i]);
+        const float2 ds8f = q8_1_mmq_get_bs(ds8[i]);
 
         sumf_d += ds8f.x * (sc[i] * sumi_d);
         sumf_m += ds8f.y *   m[i]; // sum of q8_1 block * q4_K min val
