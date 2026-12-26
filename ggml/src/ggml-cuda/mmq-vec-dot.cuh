@@ -310,6 +310,15 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     }
 }
 
+// (scale, sum) of 32 values of y, see mmq_get_q8_1_ds_layout
+template <ggml_type type> static __device__ __forceinline__ float2 mmq_get_y_ds(const half2 & ds) {
+    if constexpr (type == GGML_TYPE_Q5_K) {
+        return q8_1_mmq_get_bs(ds);
+    } else {
+        return __half22float2(ds);
+    }
+}
+
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_1_q8_1_mma(
         const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
 #if defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
@@ -346,7 +355,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             load_ldmatrix(B, y_qs + j0*MMQ_TILE_Y_K + k01, MMQ_TILE_Y_K);
 
             const int j = j0 + tile_C::get_j(0);
-            const float2 dsB = __half22float2(y_dm[j*MMQ_TILE_Y_K + k01/QI8_1]);
+            const float2 dsB = mmq_get_y_ds<type>(y_dm[j*MMQ_TILE_Y_K + k01/QI8_1]);
 
 #pragma unroll
             for (int n = 0; n < ntx; ++n) {
@@ -419,7 +428,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             for (int l = 0; l < tile_C::ne/2; ++l) {
                 const int j = j0 + tile_C::get_j(l);
 
-                dsB[l] = __half22float2(y_dm[j*MMQ_TILE_Y_K + k01/QI8_1]);
+                dsB[l] = mmq_get_y_ds<type>(y_dm[j*MMQ_TILE_Y_K + k01/QI8_1]);
             }
 
 #pragma unroll

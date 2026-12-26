@@ -45,6 +45,15 @@ struct m3_params {
 
 enum m3_mode { M3_SERIAL, M3_PHASE1, M3_PHASE3 };
 
+// where the state of a head is kept during the scan
+enum m3_state { M3_STATE_VRAM, M3_STATE_SMEM, M3_STATE_REGS };
+
+// M3_STATE_REGS is only for the shape of Olala, each thread owns M3_REGS_P x M3_REGS_D elements
+#define M3_REGS_D_QK 128
+#define M3_REGS_D_V  64
+#define M3_REGS_P    (M3_REGS_D_V*WARP_SIZE/M3_NTHREADS)
+#define M3_REGS_D    (M3_REGS_D_QK/WARP_SIZE)
+
 static __device__ __forceinline__ float m3_softplus(float x) {
     return fmaxf(x, 0.0f) + logf(expf(-fabsf(x)) + 1.0f);
 }
@@ -135,7 +144,7 @@ static __device__ __forceinline__ void m3_rms(const m3_params & P, int64_t tok, 
     }
 }
 
-template <m3_mode mode, bool state_in_smem, int RT>
+template <m3_mode mode, m3_state state, int RT>
 static __global__ void __launch_bounds__(M3_NTHREADS) mamba3_mimo_scan_cuda(const m3_params P) {
     const int h   = blockIdx.y;
     const int seq = blockIdx.z;
@@ -144,9 +153,17 @@ static __global__ void __launch_bounds__(M3_NTHREADS) mamba3_mimo_scan_cuda(cons
     const int tid = threadIdx.x, nth = blockDim.x;
     const int lane = tid % WARP_SIZE, warp = tid / WARP_SIZE, nw = nth / WARP_SIZE;
 
-    constexpr int R = RT;
-    const int D_qk = P.D_qk, D_v = P.D_v, H = P.H, n_ang = P.n_ang;
+    constexpr int  R = RT;
+    constexpr bool state_in_smem = state == M3_STATE_SMEM;
+    constexpr bool state_in_regs = state == M3_STATE_REGS;
+    const int D_qk = state_in_regs ? M3_REGS_D_QK : P.D_qk;
+    const int D_v  = state_in_regs ? M3_REGS_D_V  : P.D_v;
+    const int H = P.H, n_ang = P.n_ang;
     const int64_t SD = (int64_t) D_qk*D_v;
+
+    // rows p = warp + ip*nw and columns d = lane + id*WARP_SIZE of the state owned by this thread
+    const int np = state_in_regs ? M3_REGS_P : (D_v  - warp + nw        - 1)/nw;
+    const int nd = state_in_regs ? M3_REGS_D : (D_qk - lane + WARP_SIZE - 1)/WARP_SIZE;
 
     const int t0 = mode == M3_SERIAL ? 0   : nc*M3_CHUNK;
     const int tc = mode == M3_SERIAL ? P.T : min(M3_CHUNK, P.T - t0);
@@ -168,18 +185,25 @@ static __global__ void __launch_bounds__(M3_NTHREADS) mamba3_mimo_scan_cuda(cons
     float * rms = ang + n_ang;
     float * S   = state_in_smem ? rms + 2*R : (mode == M3_SERIAL ? s_out + h*SD : W);
 
+    float Sr[M3_REGS_P][M3_REGS_D]; // M3_STATE_REGS
+
     // initial state
-    for (int64_t i = tid; i < SD; i += nth) {
-        float s0;
-        if constexpr (mode == M3_SERIAL) {
-            s0 = s_in[h*SD + i];
-        } else if constexpr (mode == M3_PHASE1) {
-            s0 = 0.0f;
-        } else {
-            s0 = W[i]; // carry-in left by phase 2
-        }
-        if (state_in_smem || mode != M3_PHASE3) {
-            S[i] = s0;
+    for (int ip = 0; ip < np; ++ip) {
+        for (int id = 0; id < nd; ++id) {
+            const int64_t i = (int64_t) (warp + ip*nw)*D_qk + lane + id*WARP_SIZE;
+            float s0;
+            if constexpr (mode == M3_SERIAL) {
+                s0 = s_in[h*SD + i];
+            } else if constexpr (mode == M3_PHASE1) {
+                s0 = 0.0f;
+            } else {
+                s0 = W[i]; // carry-in left by phase 2
+            }
+            if constexpr (state_in_regs) {
+                Sr[ip][id] = s0;
+            } else if (state_in_smem || mode != M3_PHASE3) {
+                S[i] = s0;
+            }
         }
     }
     if constexpr (mode == M3_SERIAL) {
@@ -246,7 +270,8 @@ static __global__ void __launch_bounds__(M3_NTHREADS) mamba3_mimo_scan_cuda(cons
         m3_build_operands(P, h, tok, cs, sn, rms, k_c, qb, v_c, zb, want_y);
         __syncthreads();
 
-        for (int p = warp; p < D_v; p += nw) {
+        for (int ip = 0; ip < np; ++ip) {
+            const int p = warp + ip*nw;
             float vc[R], vp[R], acc[R];
 #pragma unroll
             for (int r = 0; r < R; ++r) {
@@ -255,15 +280,17 @@ static __global__ void __launch_bounds__(M3_NTHREADS) mamba3_mimo_scan_cuda(cons
                 acc[r] = 0.0f;
             }
             float * Sp = S + (int64_t) p*D_qk;
-            for (int d = lane; d < D_qk; d += WARP_SIZE) {
+            for (int id = 0; id < nd; ++id) {
+                const int d = lane + id*WARP_SIZE;
                 float c_acc = 0.0f, p_acc = 0.0f;
 #pragma unroll
                 for (int r = 0; r < R; ++r) {
                     c_acc += vc[r]*k_c[r*D_qk + d];
                     p_acc += vp[r]*k_p[r*D_qk + d];
                 }
-                const float s = cf.alpha*Sp[d] + cf.beta*p_acc + cf.gamma*c_acc;
-                Sp[d] = s;
+                float & sd = state_in_regs ? Sr[ip][id] : Sp[d];
+                const float s = cf.alpha*sd + cf.beta*p_acc + cf.gamma*c_acc;
+                sd = s;
                 if constexpr (want_y) {
 #pragma unroll
                     for (int r = 0; r < R; ++r) {
@@ -286,6 +313,14 @@ static __global__ void __launch_bounds__(M3_NTHREADS) mamba3_mimo_scan_cuda(cons
         }
         __syncthreads();
         prv = cur;
+    }
+
+    if constexpr (state_in_regs && mode != M3_PHASE3) {
+        for (int ip = 0; ip < np; ++ip) {
+            for (int id = 0; id < nd; ++id) {
+                S[(int64_t) (warp + ip*nw)*D_qk + lane + id*WARP_SIZE] = Sr[ip][id];
+            }
+        }
     }
 
     const bool last = mode == M3_SERIAL || (mode == M3_PHASE3 && nc == P.n_chunks - 1);
@@ -372,12 +407,19 @@ static __global__ void mamba3_mimo_chunk_scan_cuda(const m3_params P) {
 
 template <m3_mode mode, int RT>
 static void m3_launch_r(const m3_params & P, dim3 grid, size_t smem_ops, size_t smem_state, bool in_smem, cudaStream_t stream) {
+#ifdef GGML_USE_HIP
+    // AMD GPUs do not have enough shared memory for the state
+    if (P.D_qk == M3_REGS_D_QK && P.D_v == M3_REGS_D_V) {
+        mamba3_mimo_scan_cuda<mode, M3_STATE_REGS, RT><<<grid, M3_NTHREADS, smem_ops, stream>>>(P);
+        return;
+    }
+#endif // GGML_USE_HIP
     if (in_smem) {
         // the limit is raised once per device: use the maximum, the size depends on the shape
-        CUDA_SET_SHARED_MEMORY_LIMIT((mamba3_mimo_scan_cuda<mode, true, RT>), ggml_cuda_info().devices[ggml_cuda_get_device()].smpbo);
-        mamba3_mimo_scan_cuda<mode, true, RT><<<grid, M3_NTHREADS, smem_ops + smem_state, stream>>>(P);
+        CUDA_SET_SHARED_MEMORY_LIMIT((mamba3_mimo_scan_cuda<mode, M3_STATE_SMEM, RT>), ggml_cuda_info().devices[ggml_cuda_get_device()].smpbo);
+        mamba3_mimo_scan_cuda<mode, M3_STATE_SMEM, RT><<<grid, M3_NTHREADS, smem_ops + smem_state, stream>>>(P);
     } else {
-        mamba3_mimo_scan_cuda<mode, false, RT><<<grid, M3_NTHREADS, smem_ops, stream>>>(P);
+        mamba3_mimo_scan_cuda<mode, M3_STATE_VRAM, RT><<<grid, M3_NTHREADS, smem_ops, stream>>>(P);
     }
 }
 

@@ -327,6 +327,7 @@ bool ggml_cuda_mmq_has_f32_scale(enum ggml_type type) {
         case GGML_TYPE_Q5_0:
         case GGML_TYPE_Q8_0:
         case GGML_TYPE_Q3_K:
+        case GGML_TYPE_Q5_K:
         case GGML_TYPE_Q6_K:
         case GGML_TYPE_IQ2_XXS:
         case GGML_TYPE_IQ2_XS:
@@ -335,7 +336,7 @@ bool ggml_cuda_mmq_has_f32_scale(enum ggml_type type) {
         case GGML_TYPE_IQ3_S:
         case GGML_TYPE_IQ4_XS:
         case GGML_TYPE_IQ4_NL:
-            return mmq_get_q8_1_ds_layout(type) == MMQ_Q8_1_DS_LAYOUT_D4;
+            return mmq_get_q8_1_ds_layout(type) == MMQ_Q8_1_DS_LAYOUT_D4 || mmq_get_q8_1_ds_layout(type) == MMQ_Q8_1_DS_LAYOUT_BS4;
         default:
             return false;
     }

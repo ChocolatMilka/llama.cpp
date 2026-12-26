@@ -1897,7 +1897,9 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         return;
     }
     if (ggml_cuda_mul_mat_src1_wide(src0, dst)) {
-        if (ggml_cuda_mmq_has_f32_scale(src0->type) && ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0)) {
+        if (ggml_cuda_mmvq_has_f32_scale(src0->type) && ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
+            ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst, nullptr, /*ds_f32 =*/ true);
+        } else if (ggml_cuda_mmq_has_f32_scale(src0->type) && ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0)) {
             ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst);
         } else {
             ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
@@ -1910,6 +1912,20 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     }
     if (ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0)) {
         ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst);
+        return;
+    }
+    // a rocBLAS call costs much more than a tiny matrix product (e.g. the low-rank K/V expansion of Olala)
+    if (GGML_CUDA_CC_IS_AMD(cc) && src0->type == GGML_TYPE_F32 && ne00 <= 16 && ne11 <= 4*MMVF_MAX_BATCH_SIZE
+            && ggml_cuda_should_use_mmvf(src0->type, cc, src0->ne, src0->nb, /*ne11 =*/ 1)) {
+        for (int64_t i = 0; i < ne11; i += MMVF_MAX_BATCH_SIZE) {
+            ggml_tensor src1_cols = *src1;
+            ggml_tensor dst_cols  = *dst;
+            src1_cols.ne[1] = std::min<int64_t>(MMVF_MAX_BATCH_SIZE, ne11 - i);
+            dst_cols.ne[1]  = src1_cols.ne[1];
+            src1_cols.data  = (char *) src1->data + i*nb11;
+            dst_cols.data   = (char *) dst->data  + i*nb1;
+            ggml_cuda_mul_mat_vec_f(ctx, src0, &src1_cols, nullptr, &dst_cols);
+        }
         return;
     }
     ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
@@ -1926,6 +1942,9 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
     }
 
     if (ggml_cuda_mul_mat_src1_wide(src0, dst)) {
+        if (ggml_cuda_mmvq_has_f32_scale(src0->type) && dst->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc)) {
+            return false;
+        }
         return !(ggml_cuda_mmq_has_f32_scale(src0->type) &&
                  ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[2], /*n_experts=*/src0->ne[2]));
     }
@@ -1966,6 +1985,10 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
     const bool src1_wide = ggml_cuda_mul_mat_src1_wide(src0, dst);
     if (src1_wide) {
+        if (ggml_cuda_mmvq_has_f32_scale(src0->type) && ne2 <= get_mmvq_mmid_max_batch(src0->type, cc)) {
+            ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst, nullptr, /*ds_f32 =*/ true);
+            return;
+        }
         if (ggml_cuda_mmq_has_f32_scale(src0->type) && ggml_cuda_should_use_mmq(src0->type, cc, ne12, /*n_experts=*/ne02)) {
             ggml_cuda_mul_mat_q(ctx, src0, src1, ids, dst);
             return;
