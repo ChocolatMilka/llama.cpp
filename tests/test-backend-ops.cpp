@@ -10978,6 +10978,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_mul_mat_id_wide(type_a, GGML_TYPE_F32, 8, 2, false, 64, n, 256, 1e6f));
         }
     }
+    // the block scales are also beyond the half range (not Q8_0: the CPU reference has half scales)
+    for (ggml_type type_a : {GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
+        for (int64_t n : {1, 5, 8, 9, 33}) {
+            test_cases.emplace_back(new test_mul_mat_wide(type_a, 384, n, 768, 1e10f));
+            test_cases.emplace_back(new test_mul_mat_id_wide(type_a, GGML_TYPE_F32, 16, 6, false, 384, n, 768, 1e10f));
+        }
+    }
 
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 576, 512, 576, {1,1}, {1,1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 1, 2048, 8192, {1,  1}, {1, 1}));
