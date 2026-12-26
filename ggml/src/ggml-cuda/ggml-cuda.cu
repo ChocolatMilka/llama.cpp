@@ -1914,6 +1914,20 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst);
         return;
     }
+    // a rocBLAS call costs much more than a tiny matrix product (e.g. the low-rank K/V expansion of Olala)
+    if (GGML_CUDA_CC_IS_AMD(cc) && src0->type == GGML_TYPE_F32 && ne00 <= 16 && ne11 <= 4*MMVF_MAX_BATCH_SIZE
+            && ggml_cuda_should_use_mmvf(src0->type, cc, src0->ne, src0->nb, /*ne11 =*/ 1)) {
+        for (int64_t i = 0; i < ne11; i += MMVF_MAX_BATCH_SIZE) {
+            ggml_tensor src1_cols = *src1;
+            ggml_tensor dst_cols  = *dst;
+            src1_cols.ne[1] = std::min<int64_t>(MMVF_MAX_BATCH_SIZE, ne11 - i);
+            dst_cols.ne[1]  = src1_cols.ne[1];
+            src1_cols.data  = (char *) src1->data + i*nb11;
+            dst_cols.data   = (char *) dst->data  + i*nb1;
+            ggml_cuda_mul_mat_vec_f(ctx, src0, &src1_cols, nullptr, &dst_cols);
+        }
+        return;
+    }
     ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
 }
 
