@@ -12098,6 +12098,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
 
+    // Olala: decode, short and full ubatch
+    for (int64_t n_tok : { 1, 32, 512 }) {
+        test_cases.emplace_back(new test_mamba3_mimo(128, 4, 64, 48, n_tok, 1));
+    }
+
     // Olala factored TPA attention, decode of one sequence (contiguous cells), and the full-cache equivalent
     // (flash_attn_ext, 12 kv heads x GQA 4, softcap 150)
     for (int n_kv : { 256, 1024, 4096, 8192, 32768, 131072 }) {
