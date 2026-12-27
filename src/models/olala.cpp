@@ -79,6 +79,8 @@ static thread_local ggml_backend_dev_t olala_layer_dev = nullptr;
 // the Metal Olala kernels (fused MoE, TPA prep) are decode kernels: ubatches above this many tokens use the graph path
 // (OLALA_NO_FUSED_MOE forces the graph path for the MoE)
 static constexpr int64_t OLALA_METAL_MAX_TOKENS = 32;
+// same for the CUDA kernels that do one row per warp (fused MoE and build_olala_mmv_cuda)
+static constexpr int64_t OLALA_CUDA_MAX_TOKENS = 8;
 
 // factored TPA cache: batches above this many tokens per sequence expand the cache for the attention
 static constexpr int64_t OLALA_TPA_FACTORED_MAX_T = 8;
@@ -904,6 +906,22 @@ static void olala_geodesic_kernel(ggml_tensor * dst, int ith, int nth, void * us
             y[i] = x[i]*c + y[i]*s;
         }
     }
+}
+
+// Products of x with several weights, concatenated. For a few tokens this is a single launch on AMD GPUs.
+// Returns nullptr if the plain products have to be used.
+static ggml_tensor * build_olala_mmv_cuda(ggml_context * ctx, ggml_tensor * x, std::vector<ggml_tensor *> weights) {
+    if (!olala_layer_cuda || x->ne[1] > OLALA_CUDA_MAX_TOKENS) {
+        return nullptr;
+    }
+    ggml_tensor * out = ggml_olala_mmv(ctx, x, weights.data(), (int) weights.size());
+    return ggml_backend_dev_supports_op(olala_layer_dev, out) ? out : nullptr;
+}
+
+// output projection of the mixers
+static ggml_tensor * build_olala_mixer_out(ggml_context * ctx, ggml_tensor * wo, ggml_tensor * y) {
+    ggml_tensor * out = build_olala_mmv_cuda(ctx, y, { wo });
+    return out ? out : ggml_mul_mat(ctx, wo, y);
 }
 
 static ggml_tensor * build_olala_geodesic_fused(
@@ -3027,13 +3045,18 @@ static ggml_tensor * build_olala_m_mixer_real(
 
     // 1) Static projection: ssm_in @ cur → (H · (2·D_v + 3), L).
     ggml_tensor * proj_static = nullptr;
-    if (!mega_decode) {
+    ggml_tensor * proj_dyn    = nullptr;
+    if (ggml_tensor * proj = fused_op ? build_olala_mmv_cuda(ctx, cur, { layer.ssm_in_dyn, layer.ssm_in }) : nullptr) {
+        ggml_set_name(proj, "m_proj_fused");
+        proj_dyn    = ggml_view_2d(ctx, proj, layer.ssm_in_dyn->ne[1], n_tokens, proj->nb[1], 0);
+        proj_static = ggml_view_2d(ctx, proj, layer.ssm_in->ne[1],     n_tokens, proj->nb[1], ggml_row_size(proj->type, layer.ssm_in_dyn->ne[1]));
+    } else if (!mega_decode) {
         proj_static = ggml_mul_mat(ctx, layer.ssm_in, cur);
         ggml_set_name(proj_static, "m_in_proj");
     }
     const int64_t per_head_size = 2 * D_v + 3;
     ggml_tensor * per = nullptr, * z_in = nullptr, * x_in = nullptr;
-    if (!mega_decode) {
+    if (expanded_path || (!mega_decode && !fused_op)) {
         per = ggml_reshape_3d(ctx, proj_static, per_head_size, H_ssm, n_tokens);
         // Split z, x, dt_raw, A_raw, trap_raw via views.
         z_in = ggml_view_3d(ctx, per, D_v, H_ssm, n_tokens,
@@ -3055,8 +3078,10 @@ static ggml_tensor * build_olala_m_mixer_real(
 
     // 2) Dynamic projection: ssm_in_dyn @ cur → (2·R·G·D_qk + num_angles, L),
     //    laid out as [B(R·G·D_qk) | C(R·G·D_qk) | angle(num_angles)] along ne[0].
-    ggml_tensor * proj_dyn = ggml_mul_mat(ctx, layer.ssm_in_dyn, cur);
-    ggml_set_name(proj_dyn, "m_proj_dyn");
+    if (proj_dyn == nullptr) {
+        proj_dyn = ggml_mul_mat(ctx, layer.ssm_in_dyn, cur);
+        ggml_set_name(proj_dyn, "m_proj_dyn");
+    }
     const int64_t BC_size = R * G * D_qk;
     ggml_tensor * B_flat = ggml_view_2d(ctx, proj_dyn, BC_size, n_tokens,
                                         proj_dyn->nb[1], /*off*/ 0);
@@ -3398,7 +3423,7 @@ post_recurrence:
         y = dump_m_stage(y, "06_kernel_out");
         // mixer_proj: (D_v · H, L) → (n_embd, L)
         ggml_tensor * y_flat = ggml_reshape_2d(ctx, y, D_v * H_ssm, n_tokens);
-        out = ggml_mul_mat(ctx, layer.wo, y_flat);
+        out = build_olala_mixer_out(ctx, layer.wo, y_flat);
         ggml_set_name(out, "m_out_proj");
     }
 
@@ -3431,6 +3456,7 @@ static ggml_tensor * build_olala_v_mixer(
         llm_graph_input_rs * inp_rs,
         const llama_memory_recurrent_context * mctx_recr,
         ggml_tensor * cur,        // (n_embd, n_tokens)
+        ggml_tensor * inp_pos,
         const llama_hparams & hparams,
         int64_t n_tokens,
         int il) {
@@ -3476,7 +3502,7 @@ static ggml_tensor * build_olala_v_mixer(
         ggml_tensor * shift_view = gctx.build_rs(inp_rs, states_all, hparams.n_embd_r(), n_seqs);       // (n_embd_r, n_seqs)
 
         const float slw_wsize_f = (float) std::max<uint32_t>(hparams.olala_slw_wsize, 1u);
-        ggml_tensor * prep = ggml_olala_tpa_prep_factored(ctx, pr, shift_view, gctx.build_inp_pos(),
+        ggml_tensor * prep = ggml_olala_tpa_prep_factored(ctx, pr, shift_view, inp_pos,
                 layer.attn_q_norm, layer.attn_k_norm, layer.attn_softmax_scaler,
                 (int) n_head, (int) n_kv, (int) rank, (int) head_dim, (int) n_signal, (int) n_seqs,
                 hparams.f_norm_rms_eps, slw_wsize_f, gate_b);
@@ -3577,7 +3603,7 @@ static ggml_tensor * build_olala_v_mixer(
             : gctx.build_rs(inp_rs, states_all, hparams.n_embd_r(), n_seqs);                       // (n_embd_r, n_seqs)
 
         const float slw_wsize_f = (float) std::max<uint32_t>(hparams.olala_slw_wsize, 1u);
-        ggml_tensor * prep = ggml_olala_tpa_prep(ctx, pr, shift_view, gctx.build_inp_pos(),
+        ggml_tensor * prep = ggml_olala_tpa_prep(ctx, pr, shift_view, inp_pos,
                 layer.attn_q_norm, layer.attn_k_norm, layer.attn_softmax_scaler,
                 (int) n_head, (int) n_kv, (int) rank, (int) head_dim, (int) n_signal, (int) n_seqs,
                 hparams.f_norm_rms_eps, slw_wsize_f, gate_b);
@@ -3608,7 +3634,7 @@ static ggml_tensor * build_olala_v_mixer(
         attn_out = ggml_reshape_3d(ctx, attn_out, head_dim, n_head, n_tokens);
 
         ggml_tensor * y_attn = ggml_olala_diff_gate(ctx, attn_out, lam, gs);
-        ggml_tensor * v_out  = ggml_mul_mat(ctx, layer.wo, y_attn);
+        ggml_tensor * v_out  = build_olala_mixer_out(ctx, layer.wo, y_attn);
         ggml_set_name(v_out, "v_out_proj");
         return v_out;
     }
@@ -3663,7 +3689,7 @@ static ggml_tensor * build_olala_v_mixer(
             const size_t row_size = hparams.n_embd_r() * ggml_element_size(states_all);
             ggml_tensor * cache_view = ggml_view_2d(ctx, states_all,
                     hparams.n_embd_r(), n_seqs, states_all->nb[1], kv_head * row_size);
-            ggml_tensor * args[7] = { Kcur, Vcur, ak, av, gctx.build_inp_pos(), shift_view, cache_view };
+            ggml_tensor * args[7] = { Kcur, Vcur, ak, av, inp_pos, shift_view, cache_view };
             auto * sud = (olala_vshift_userdata *) std::malloc(sizeof(olala_vshift_userdata));
             sud->n_seqs = n_seqs;
             ggml_tensor * kv_new = ggml_custom_4d(ctx, GGML_TYPE_F32,
@@ -3692,7 +3718,7 @@ static ggml_tensor * build_olala_v_mixer(
         // α-zero mask: 0 at sequence position 0, 1 elsewhere. Computed from
         // build_inp_pos so it works for any batch start position AND multi-seq
         // (each seq's first token has pos=0).
-        ggml_tensor * pos_f32   = ggml_cast(ctx, gctx.build_inp_pos(), GGML_TYPE_F32);
+        ggml_tensor * pos_f32   = ggml_cast(ctx, inp_pos, GGML_TYPE_F32);
         ggml_tensor * pos_mask  = ggml_clamp(ctx, pos_f32, 0.0f, 1.0f);          // (n_tokens,)
         ggml_tensor * pos_mask_kv = ggml_reshape_3d(ctx, pos_mask, 1, 1, n_tokens);
 
@@ -3767,7 +3793,7 @@ post_shift:;
     // https://arxiv.org/abs/2501.19399
     {
         const float slw_wsize_f = (float) std::max<uint32_t>(hparams.olala_slw_wsize, 1u);
-        ggml_tensor * pos_f32      = ggml_cast(ctx, gctx.build_inp_pos(), GGML_TYPE_F32);
+        ggml_tensor * pos_f32      = ggml_cast(ctx, inp_pos, GGML_TYPE_F32);
         ggml_tensor * pos_plus_one = ggml_scale_bias(ctx, pos_f32, 1.0f, 1.0f);
         ggml_tensor * pos_clamped  = ggml_clamp(ctx, pos_plus_one, 1.0f, slw_wsize_f);
         ggml_tensor * log_pos      = ggml_reshape_3d(ctx, ggml_log(ctx, pos_clamped), 1, 1, n_tokens);
@@ -3831,6 +3857,7 @@ llama_model_olala::graph::graph(const llama_model & model, const llm_graph_param
     const auto * mctx_recr = inp_rs->mctx;
     const llama_ubatch & ubatch_ref = this->ubatch;
 
+    ggml_tensor * inp_pos     = build_inp_pos();
     ggml_tensor * inp_out_ids = build_inp_out_ids();
     const int64_t n_tokens_g = (int64_t) inpL->ne[1];
 
@@ -3859,7 +3886,7 @@ llama_model_olala::graph::graph(const llama_model & model, const llm_graph_param
                                                 ubatch_ref, il);
         } else {
             y_mixer = build_olala_v_mixer(*this, model, inp_attn, inp_rs, mctx_recr,
-                                           residual, hparams, n_tokens_g, il);
+                                           residual, inp_pos, hparams, n_tokens_g, il);
         }
         cb(y_mixer, "mixer_out", il);
 
@@ -3879,10 +3906,11 @@ llama_model_olala::graph::graph(const llama_model & model, const llm_graph_param
         // ubatch size (it processes pairs grouped by expert, fine for prefill too)
         const bool lazy_experts = model.can_prefetch.count(model.layers[il].ffn_up_exps) > 0 &&
                                   model.can_prefetch.count(model.layers[il].ffn_down_exps) > 0;
-        const bool metal_moe = olala_layer_metal && !lazy_experts && cur->ne[1] <= OLALA_METAL_MAX_TOKENS;
+        const bool gpu_moe = !lazy_experts &&
+            ((olala_layer_metal && cur->ne[1] <= OLALA_METAL_MAX_TOKENS) || (olala_layer_cuda && cur->ne[1] <= OLALA_CUDA_MAX_TOKENS));
         // (lazy experts on a GPU layer: the CPU fused op too - the only path that pages the experts in and out)
-        const bool use_moe_op = (olala_layer_cpu || metal_moe || lazy_experts) && !force_no_fused_moe && !olala_dump_dir() &&
-            (cur->ne[1] <= olala_fused_moe_max_tokens() || lazy_experts || metal_moe) &&
+        const bool use_moe_op = (olala_layer_cpu || gpu_moe || lazy_experts) && !force_no_fused_moe && !olala_dump_dir() &&
+            (cur->ne[1] <= olala_fused_moe_max_tokens() || lazy_experts || gpu_moe) &&
             !olala_tensor_repacked(model.layers[il].ffn_latent_down) &&
             !olala_tensor_repacked(model.layers[il].ffn_up_exps) &&
             !olala_tensor_repacked(model.layers[il].ffn_down_exps) &&
@@ -3904,9 +3932,9 @@ llama_model_olala::graph::graph(const llama_model & model, const llm_graph_param
                     model.layers[il].ffn_down_shexp,
                     (int) n_expert_used, hparams.expert_weights_scale,
                     lazy_experts ? olala_expert_cache_mib(model) : -1);
-            // a Metal layer whose weights the Metal kernels cannot read (e.g. Q5_K experts) takes the graph path below:
+            // a GPU layer whose weights the kernels cannot read (e.g. Q5_K experts) takes the graph path below:
             // the op would otherwise fall back to the CPU, one round trip per layer
-            if (metal_moe && !lazy_experts && !ggml_backend_dev_supports_op(olala_layer_dev, moe_op)) {
+            if (gpu_moe && !lazy_experts && !ggml_backend_dev_supports_op(olala_layer_dev, moe_op)) {
                 moe_op = nullptr;
             }
         }

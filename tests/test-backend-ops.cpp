@@ -12103,6 +12103,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_olala_moe(GGML_TYPE_F16,   256,  3, 128,  32, 128,  256, 4, 1.0f));  // small dims, f16
     test_cases.emplace_back(new test_olala_moe(GGML_TYPE_F32,   128,  2, 128,  16, 128,  128, 2, 1.5f));  // f32, n_ff_sh < n_embd (CPU reference dsh fix)
     test_cases.emplace_back(new test_olala_moe(GGML_TYPE_F32,   256,  5, 128,  16, 256,  128, 3, 1.5f));  // f32, 5 tokens (2 passes of kernel a)
+    test_cases.emplace_back(new test_olala_moe(GGML_TYPE_F32,   128,  2, 128, 256, 128,  128, 6, 2.45f)); // as many experts as the model
+    test_cases.emplace_back(new test_olala_moe(GGML_TYPE_F32,   128,  2, 128, 600, 128,  128, 6, 2.45f)); // more experts than threads in a block
     test_cases.emplace_back(new test_olala_moe(GGML_TYPE_Q8_0, 1536,  1, 384,  32, 768, 1536, 6, 2.45f, 3)); // Q8_0 decode, geodesic in and out
     test_cases.emplace_back(new test_olala_moe(GGML_TYPE_BF16, 1536,  1, 384,  32, 768, 1536, 6, 2.45f, 4)); // decode, output geodesic on the input (model)
     test_cases.emplace_back(new test_olala_moe(GGML_TYPE_BF16, 1536,  1, 384,  32, 768, 1536, 6, 2.45f, 6)); // decode, both geodesics as in the model
