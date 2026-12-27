@@ -3431,6 +3431,7 @@ static ggml_tensor * build_olala_v_mixer(
         llm_graph_input_rs * inp_rs,
         const llama_memory_recurrent_context * mctx_recr,
         ggml_tensor * cur,        // (n_embd, n_tokens)
+        ggml_tensor * inp_pos,
         const llama_hparams & hparams,
         int64_t n_tokens,
         int il) {
@@ -3476,7 +3477,7 @@ static ggml_tensor * build_olala_v_mixer(
         ggml_tensor * shift_view = gctx.build_rs(inp_rs, states_all, hparams.n_embd_r(), n_seqs);       // (n_embd_r, n_seqs)
 
         const float slw_wsize_f = (float) std::max<uint32_t>(hparams.olala_slw_wsize, 1u);
-        ggml_tensor * prep = ggml_olala_tpa_prep_factored(ctx, pr, shift_view, gctx.build_inp_pos(),
+        ggml_tensor * prep = ggml_olala_tpa_prep_factored(ctx, pr, shift_view, inp_pos,
                 layer.attn_q_norm, layer.attn_k_norm, layer.attn_softmax_scaler,
                 (int) n_head, (int) n_kv, (int) rank, (int) head_dim, (int) n_signal, (int) n_seqs,
                 hparams.f_norm_rms_eps, slw_wsize_f, gate_b);
@@ -3577,7 +3578,7 @@ static ggml_tensor * build_olala_v_mixer(
             : gctx.build_rs(inp_rs, states_all, hparams.n_embd_r(), n_seqs);                       // (n_embd_r, n_seqs)
 
         const float slw_wsize_f = (float) std::max<uint32_t>(hparams.olala_slw_wsize, 1u);
-        ggml_tensor * prep = ggml_olala_tpa_prep(ctx, pr, shift_view, gctx.build_inp_pos(),
+        ggml_tensor * prep = ggml_olala_tpa_prep(ctx, pr, shift_view, inp_pos,
                 layer.attn_q_norm, layer.attn_k_norm, layer.attn_softmax_scaler,
                 (int) n_head, (int) n_kv, (int) rank, (int) head_dim, (int) n_signal, (int) n_seqs,
                 hparams.f_norm_rms_eps, slw_wsize_f, gate_b);
@@ -3663,7 +3664,7 @@ static ggml_tensor * build_olala_v_mixer(
             const size_t row_size = hparams.n_embd_r() * ggml_element_size(states_all);
             ggml_tensor * cache_view = ggml_view_2d(ctx, states_all,
                     hparams.n_embd_r(), n_seqs, states_all->nb[1], kv_head * row_size);
-            ggml_tensor * args[7] = { Kcur, Vcur, ak, av, gctx.build_inp_pos(), shift_view, cache_view };
+            ggml_tensor * args[7] = { Kcur, Vcur, ak, av, inp_pos, shift_view, cache_view };
             auto * sud = (olala_vshift_userdata *) std::malloc(sizeof(olala_vshift_userdata));
             sud->n_seqs = n_seqs;
             ggml_tensor * kv_new = ggml_custom_4d(ctx, GGML_TYPE_F32,
@@ -3692,7 +3693,7 @@ static ggml_tensor * build_olala_v_mixer(
         // α-zero mask: 0 at sequence position 0, 1 elsewhere. Computed from
         // build_inp_pos so it works for any batch start position AND multi-seq
         // (each seq's first token has pos=0).
-        ggml_tensor * pos_f32   = ggml_cast(ctx, gctx.build_inp_pos(), GGML_TYPE_F32);
+        ggml_tensor * pos_f32   = ggml_cast(ctx, inp_pos, GGML_TYPE_F32);
         ggml_tensor * pos_mask  = ggml_clamp(ctx, pos_f32, 0.0f, 1.0f);          // (n_tokens,)
         ggml_tensor * pos_mask_kv = ggml_reshape_3d(ctx, pos_mask, 1, 1, n_tokens);
 
@@ -3767,7 +3768,7 @@ post_shift:;
     // https://arxiv.org/abs/2501.19399
     {
         const float slw_wsize_f = (float) std::max<uint32_t>(hparams.olala_slw_wsize, 1u);
-        ggml_tensor * pos_f32      = ggml_cast(ctx, gctx.build_inp_pos(), GGML_TYPE_F32);
+        ggml_tensor * pos_f32      = ggml_cast(ctx, inp_pos, GGML_TYPE_F32);
         ggml_tensor * pos_plus_one = ggml_scale_bias(ctx, pos_f32, 1.0f, 1.0f);
         ggml_tensor * pos_clamped  = ggml_clamp(ctx, pos_plus_one, 1.0f, slw_wsize_f);
         ggml_tensor * log_pos      = ggml_reshape_3d(ctx, ggml_log(ctx, pos_clamped), 1, 1, n_tokens);
@@ -3831,6 +3832,7 @@ llama_model_olala::graph::graph(const llama_model & model, const llm_graph_param
     const auto * mctx_recr = inp_rs->mctx;
     const llama_ubatch & ubatch_ref = this->ubatch;
 
+    ggml_tensor * inp_pos     = build_inp_pos();
     ggml_tensor * inp_out_ids = build_inp_out_ids();
     const int64_t n_tokens_g = (int64_t) inpL->ne[1];
 
@@ -3859,7 +3861,7 @@ llama_model_olala::graph::graph(const llama_model & model, const llm_graph_param
                                                 ubatch_ref, il);
         } else {
             y_mixer = build_olala_v_mixer(*this, model, inp_attn, inp_rs, mctx_recr,
-                                           residual, hparams, n_tokens_g, il);
+                                           residual, inp_pos, hparams, n_tokens_g, il);
         }
         cb(y_mixer, "mixer_out", il);
 
