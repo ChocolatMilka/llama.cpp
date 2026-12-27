@@ -3923,7 +3923,7 @@ llama_model_olala::graph::graph(const llama_model & model, const llm_graph_param
             // single bf16 cast here can flip which experts get selected. Force fp32
             // on the input so the matmul output is fp32 and build_moe_ffn's
             // downstream sigmoid + bias + top-k operate on fp32 values.
-            ggml_tensor * cur_f32 = ggml_cont(ctx0, ggml_cast(ctx0, cur, GGML_TYPE_F32));
+            ggml_tensor * cur_f32 = cur->type == GGML_TYPE_F32 ? cur : ggml_cont(ctx0, ggml_cast(ctx0, cur, GGML_TYPE_F32));
             ggml_tensor * router_logits = build_lora_mm(model.layers[il].ffn_gate_inp, cur_f32);
             cb(router_logits, "moe_router_logits", il);
             // Optional dump of the top-k selection for HF↔llama.cpp router comparison.
