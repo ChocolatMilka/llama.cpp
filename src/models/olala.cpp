@@ -72,6 +72,8 @@ static bool olala_state_bf16() { return olala_state_mode() != OLALA_STATE_F32; }
 static thread_local bool olala_layer_cpu = true;
 // the layer runs on the Metal backend, which implements GGML_OP_OLALA_MOE (3 dispatches)
 static thread_local bool olala_layer_metal = false;
+// the layer runs on the CUDA or the ROCm backend
+static thread_local bool olala_layer_cuda = false;
 static thread_local ggml_backend_dev_t olala_layer_dev = nullptr;
 
 // the Metal Olala kernels (fused MoE, TPA prep) are decode kernels: ubatches above this many tokens use the graph path
@@ -2951,9 +2953,9 @@ static ggml_tensor * build_olala_m_mixer_real(
                                        !olala_env_on("OLALA_M_COLSPLIT") && !olala_env_on("OLALA_NO_INPLACE_STATE");
     const bool state_inplace = inplace_env_ok && !olala_use_ggml_op() && olala_state_mode() == OLALA_STATE_F32;
     // GPU decode (one token per sequence) when every sequence reads its own cache row: the ggml op reads the state
-    // straight from the cache rows it then overwrites (the Metal serial kernel loads the whole state of a (head,
+    // straight from the cache rows it then overwrites (the Metal and CUDA serial kernels load the whole state of a (head,
     // sequence) before writing it), no gather copy.
-    const bool state_view = !state_inplace && inplace_env_ok && olala_use_ggml_op() && olala_layer_metal &&
+    const bool state_view = !state_inplace && inplace_env_ok && olala_use_ggml_op() && (olala_layer_metal || olala_layer_cuda) &&
                             olala_state_mode() == OLALA_STATE_F32 && n_tokens == (int64_t) gctx.ubatch.n_seqs &&
                             inp_rs->s_copy_ident;
     ggml_tensor * rs_states = nullptr, * rs_ids = nullptr;
@@ -3832,9 +3834,10 @@ llama_model_olala::graph::graph(const llama_model & model, const llm_graph_param
             static const bool force_portable = olala_env_on("OLALA_PORTABLE");
             olala_layer_cpu = !force_portable &&
                 (dev == nullptr || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU);
-            olala_layer_metal = !force_portable && dev != nullptr &&
-                ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU &&
-                strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "MTL") == 0;
+            const bool is_gpu = !force_portable && dev != nullptr && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU;
+            const char * reg_name = is_gpu ? ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)) : "";
+            olala_layer_metal = strcmp(reg_name, "MTL") == 0;
+            olala_layer_cuda  = strcmp(reg_name, "CUDA") == 0 || strcmp(reg_name, "ROCm") == 0;
         }
 
         // Optional per-block dump for HF↔llama.cpp comparison, gated on OLALA_DUMP_DIR.

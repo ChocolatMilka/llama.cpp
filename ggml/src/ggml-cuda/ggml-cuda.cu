@@ -2897,6 +2897,70 @@ static int ggml_cuda_try_gdn_cache_fusion(
     return skip;
 }
 
+static bool ggml_cuda_tensors_overlap(const ggml_tensor * a, const ggml_tensor * b) {
+    const char * a_beg = (const char *) a->data;
+    const char * b_beg = (const char *) b->data;
+    return a_beg < b_beg + ggml_nbytes(b) && b_beg < a_beg + ggml_nbytes(a);
+}
+
+// match mamba3_mimo + the cpy of the new state into the recurrent cache, so the kernel can write it there
+static int ggml_cuda_try_mamba3_cache_fusion(const ggml_cgraph * cgraph, int node_idx, float *& state_dst) {
+    const ggml_tensor * m3 = cgraph->nodes[node_idx];
+    // the kernel skips the state tail, so the output must not be a graph output
+    if (m3->op != GGML_OP_MAMBA3_MIMO || (m3->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        return 0;
+    }
+
+    const ggml_tensor * cpy  = nullptr;
+    int                 skip = 0;
+    for (int j = node_idx + 1; j < cgraph->n_nodes && cpy == nullptr; ++j) {
+        const ggml_tensor * n = cgraph->nodes[j];
+        if (ggml_cuda_is_view_or_noop(n)) {
+            continue;
+        }
+        if (n->op != GGML_OP_CPY || (n->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+            return 0;
+        }
+        cpy  = n;
+        skip = j - node_idx;
+    }
+    if (cpy == nullptr) {
+        return 0;
+    }
+
+    const ggml_tensor * state    = m3->src[7];
+    const ggml_tensor * src      = cpy->src[0];
+    const ggml_tensor * dst      = cpy->src[1];
+    const int64_t       n_tokens = m3->src[0]->ne[1];
+    const size_t        tail_off = ggml_row_size(GGML_TYPE_F32, m3->src[4]->ne[0]*m3->src[4]->ne[2]*n_tokens);
+
+    if (src->op != GGML_OP_VIEW || src->view_src != m3 || src->view_offs != tail_off ||
+        !ggml_is_contiguous(src) || !ggml_are_same_shape(src, state)) {
+        return 0;
+    }
+    // nothing else can read the state, it will not be in the output
+    for (int j = node_idx + 1; j < cgraph->n_nodes; ++j) {
+        if (cgraph->nodes[j] == src) {
+            if (ggml_node_get_use_count(cgraph, j) != 1) {
+                return 0;
+            }
+            break;
+        }
+    }
+    if (dst->type != GGML_TYPE_F32 || dst->data == nullptr || !ggml_are_same_shape(dst, state) || !ggml_is_contiguous(dst)) {
+        return 0;
+    }
+
+    // only the one token kernels can update the state in place
+    const bool in_place = dst->data == state->data && n_tokens == state->ne[1];
+    if (ggml_cuda_tensors_overlap(dst, state) && !in_place) {
+        return 0;
+    }
+
+    state_dst = (float *) dst->data;
+    return skip;
+}
+
 static bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int node_idx, ggml_cuda_topk_moe_args & args) {
     args.sigmoid         = false;
     args.sqrt_softplus   = false;
@@ -3546,6 +3610,16 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                     *cuda_ctx, match.experts, match.expert_scale, match.weights, match.dst);
                 return match.node_count - 1;
             }
+        }
+    }
+
+    // mamba3_mimo -> cpy: write the new state into the cache
+    if (node->op == GGML_OP_MAMBA3_MIMO) {
+        float * state_dst = nullptr;
+        const int nodes_to_skip = ggml_cuda_try_mamba3_cache_fusion(cgraph, i, state_dst);
+        if (nodes_to_skip > 0) {
+            ggml_cuda_op_mamba3_mimo(*cuda_ctx, node, state_dst);
+            return nodes_to_skip;
         }
     }
 

@@ -350,7 +350,7 @@ static void m3_launch(const m3_params & P, dim3 grid, size_t smem_ops, size_t sm
     }
 }
 
-void ggml_cuda_op_mamba3_mimo(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+void ggml_cuda_op_mamba3_mimo(ggml_backend_cuda_context & ctx, ggml_tensor * dst, float * state_dst) {
     const ggml_tensor * pdyn   = dst->src[0];
     const ggml_tensor * pstat  = dst->src[1];
     const ggml_tensor * state  = dst->src[7];
@@ -387,7 +387,7 @@ void ggml_cuda_op_mamba3_mimo(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     P.n_embd_s = P.off_A + (int64_t) P.H*P.n_ang;
 
     P.y     = (float *) dst->data;
-    P.s_out = P.y + (int64_t) P.D_v*P.H*n_tok;
+    P.s_out = state_dst ? state_dst : P.y + (int64_t) P.D_v*P.H*n_tok;
 
     P.eps     = ggml_get_op_params_f32(dst, 0);
     P.a_floor = ggml_get_op_params_f32(dst, 1);
