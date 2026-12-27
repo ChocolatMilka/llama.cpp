@@ -1820,7 +1820,7 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor) {
     return use_mul_mat_vec_f;
 }
 
-static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
+static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, const bool allow_wide = false) {
     ggml_tensor *       src0 = tensor->src[0];
     ggml_tensor *       src1 = tensor->src[1];
     const ggml_tensor * dst  = tensor;
@@ -1832,7 +1832,7 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     bool use_mul_mat_vec_q = ggml_is_quantized(src0->type) && !bad_padding_clear && src1->type == GGML_TYPE_F32 &&
                              dst->type == GGML_TYPE_F32 && src1->ne[1] <= MMVQ_MAX_BATCH_SIZE;
 
-    if (ggml_cuda_mul_mat_src1_wide(src0, dst)) {
+    if (ggml_cuda_mul_mat_src1_wide(src0, dst) && !(allow_wide && ggml_cuda_mmvq_has_f32_scale(src0->type))) {
         return false;
     }
 
@@ -4283,6 +4283,23 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         return fused_node_count - 1;
     }
 
+    // mul_mat + relu^2
+    if ((node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) &&
+            ggml_can_fuse(cgraph, i, { node->op, GGML_OP_UNARY, GGML_OP_SQR }) &&
+            ggml_get_unary_op(cgraph->nodes[i + 1]) == GGML_UNARY_OP_RELU &&
+            ggml_cuda_should_fuse_mul_mat_vec_q(node, /*allow_wide =*/ true)) {
+        const ggml_tensor * ids = node->src[2];
+        ggml_tensor *       out = cgraph->nodes[i + 2];
+
+        // src1 is quantized to another buffer first, but the kernel reads the ids while it writes the output
+        if (ids == nullptr || !ggml_cuda_tensors_overlap(ids, out)) {
+            ggml_cuda_mm_fusion_args_host fusion_data{};
+            fusion_data.relu_sqr = true;
+            ggml_cuda_mul_mat_vec_q(*cuda_ctx, node->src[0], node->src[1], ids, out, &fusion_data, ggml_cuda_mul_mat_src1_wide(node->src[0], node));
+            return 2;
+        }
+    }
+
     // mul_mat + add
     for (ggml_op op : { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT_ID }) {
         const ggml_op bias_op = op == GGML_OP_MUL_MAT ? GGML_OP_ADD : GGML_OP_ADD_ID;
@@ -4332,8 +4349,8 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             break;
         }
 
-        if (ggml_cuda_should_fuse_mul_mat_vec_q(mm_node)) {
-            ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, ids, bias_node, &fusion_data);
+        if (ggml_cuda_should_fuse_mul_mat_vec_q(mm_node, /*allow_wide =*/ true)) {
+            ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, ids, bias_node, &fusion_data, ggml_cuda_mul_mat_src1_wide(src0, mm_node));
             fused_mul_mat_vec = true;
             fused_node_count  = 2;
             break;

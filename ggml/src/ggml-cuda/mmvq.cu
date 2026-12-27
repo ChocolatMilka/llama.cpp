@@ -839,6 +839,9 @@ static __global__ void mul_mat_vec_q(
                                 break;
                         }
                     }
+                    if (fusion.relu_sqr) {
+                        result = result > 0.0f ? result*result : 0.0f;
+                    }
                 }
                 dst[j*stride_col_dst + i] = result;
             }
@@ -993,6 +996,9 @@ static __global__ void mul_mat_vec_q_moe(
                         break;
                 }
             }
+            if (fusion.relu_sqr) {
+                result = result > 0.0f ? result*result : 0.0f;
+            }
         }
         dst[channel_dst*stride_channel_dst + token_idx*stride_col_dst + row0 + threadIdx.x] = result;
     }
@@ -1027,7 +1033,7 @@ static void mul_mat_vec_q_switch_fusion(
         const uint32_t ids_stride, cudaStream_t stream) {
 
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
-                            fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
+                            fusion.x_scale != nullptr || fusion.gate_scale != nullptr || fusion.relu_sqr;
     if constexpr (c_ncols_dst == 1) {
         if (has_fusion) {
             const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream);
@@ -1064,7 +1070,7 @@ static void mul_mat_vec_q_moe_launch(
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
 
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
-                            fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
+                            fusion.x_scale != nullptr || fusion.gate_scale != nullptr || fusion.relu_sqr;
 
     if (has_fusion) {
         ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, ds_f32, rows_per_block, true>, launch_params,
@@ -1523,6 +1529,7 @@ void ggml_cuda_mul_mat_vec_q(
         }
         fusion_local.glu_op = fusion->glu_op;
         fusion_local.glu_limit = fusion->glu_limit;
+        fusion_local.relu_sqr = fusion->relu_sqr;
     }
 
     // If src0 is a temporary compute buffer, clear any potential padding.
