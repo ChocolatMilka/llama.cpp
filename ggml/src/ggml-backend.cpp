@@ -1824,13 +1824,25 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         }
 
+        // without events, the copies from host buffers are queued together and waited for once
+        const bool queue_inputs = split_backend->iface.set_tensor_async != NULL && sched->events[split_backend_id][sched->cur_copy] == NULL;
+        bool inputs_queued = false;
+
         // copy the input tensors to the split backend
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
             ggml_backend_t input_backend = ggml_backend_sched_get_tensor_backend(sched, split->inputs[input_id]);
             struct ggml_tensor * input = split->inputs[input_id];
             struct ggml_tensor * input_cpy = tensor_copy(input, split_backend_id, sched->cur_copy);
 
-            if (input->flags & GGML_TENSOR_FLAG_INPUT) {
+            const bool input_is_weight = ggml_backend_buffer_get_usage(input->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
+            if (queue_inputs && !input_is_weight && ggml_backend_buffer_is_host(input->buffer)) {
+                if (!inputs_queued) {
+                    ggml_backend_synchronize(split_backend);
+                    inputs_queued = true;
+                }
+                ggml_backend_synchronize(input_backend);
+                ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, ggml_nbytes(input));
+            } else if (input->flags & GGML_TENSOR_FLAG_INPUT) {
                 // inputs from the user must be copied immediately to prevent the user overwriting the data before the copy is done
                 if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
                     ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);
@@ -1949,6 +1961,11 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                     }
                 }
             }
+        }
+
+        if (inputs_queued) {
+            // the inputs can be overwritten after this
+            ggml_backend_synchronize(split_backend);
         }
 
         if (!sched->callback_eval) {
