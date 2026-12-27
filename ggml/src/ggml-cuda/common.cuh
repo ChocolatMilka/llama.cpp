@@ -22,6 +22,8 @@
 #endif
 #include "ggml-common.h"
 
+#include "q8-1-cache.cuh"
+
 #include <array>
 #include <algorithm>
 #include <cassert>
@@ -1454,6 +1456,8 @@ struct ggml_backend_cuda_context {
     size_t cublas_workspace_sizes[GGML_CUDA_MAX_DEVICES] = {0};
 
     int curr_stream_no = 0;
+
+    ggml_cuda_q8_1_cache q8_1_cache;
 
 #ifdef USE_CUDA_GRAPH
     // Map from first_node_ptr to cuda_graph - allows multiple graphs per context
