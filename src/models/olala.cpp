@@ -79,6 +79,8 @@ static thread_local ggml_backend_dev_t olala_layer_dev = nullptr;
 // the Metal Olala kernels (fused MoE, TPA prep) are decode kernels: ubatches above this many tokens use the graph path
 // (OLALA_NO_FUSED_MOE forces the graph path for the MoE)
 static constexpr int64_t OLALA_METAL_MAX_TOKENS = 32;
+// same for the CUDA kernels that do one row per warp (fused MoE and build_olala_mmv_cuda)
+static constexpr int64_t OLALA_CUDA_MAX_TOKENS = 8;
 
 // factored TPA cache: batches above this many tokens per sequence expand the cache for the attention
 static constexpr int64_t OLALA_TPA_FACTORED_MAX_T = 8;
@@ -904,6 +906,22 @@ static void olala_geodesic_kernel(ggml_tensor * dst, int ith, int nth, void * us
             y[i] = x[i]*c + y[i]*s;
         }
     }
+}
+
+// Products of x with several weights, concatenated. For a few tokens this is a single launch on AMD GPUs.
+// Returns nullptr if the plain products have to be used.
+static ggml_tensor * build_olala_mmv_cuda(ggml_context * ctx, ggml_tensor * x, std::vector<ggml_tensor *> weights) {
+    if (!olala_layer_cuda || x->ne[1] > OLALA_CUDA_MAX_TOKENS) {
+        return nullptr;
+    }
+    ggml_tensor * out = ggml_olala_mmv(ctx, x, weights.data(), (int) weights.size());
+    return ggml_backend_dev_supports_op(olala_layer_dev, out) ? out : nullptr;
+}
+
+// output projection of the mixers
+static ggml_tensor * build_olala_mixer_out(ggml_context * ctx, ggml_tensor * wo, ggml_tensor * y) {
+    ggml_tensor * out = build_olala_mmv_cuda(ctx, y, { wo });
+    return out ? out : ggml_mul_mat(ctx, wo, y);
 }
 
 static ggml_tensor * build_olala_geodesic_fused(
@@ -3027,13 +3045,18 @@ static ggml_tensor * build_olala_m_mixer_real(
 
     // 1) Static projection: ssm_in @ cur → (H · (2·D_v + 3), L).
     ggml_tensor * proj_static = nullptr;
-    if (!mega_decode) {
+    ggml_tensor * proj_dyn    = nullptr;
+    if (ggml_tensor * proj = fused_op ? build_olala_mmv_cuda(ctx, cur, { layer.ssm_in_dyn, layer.ssm_in }) : nullptr) {
+        ggml_set_name(proj, "m_proj_fused");
+        proj_dyn    = ggml_view_2d(ctx, proj, layer.ssm_in_dyn->ne[1], n_tokens, proj->nb[1], 0);
+        proj_static = ggml_view_2d(ctx, proj, layer.ssm_in->ne[1],     n_tokens, proj->nb[1], ggml_row_size(proj->type, layer.ssm_in_dyn->ne[1]));
+    } else if (!mega_decode) {
         proj_static = ggml_mul_mat(ctx, layer.ssm_in, cur);
         ggml_set_name(proj_static, "m_in_proj");
     }
     const int64_t per_head_size = 2 * D_v + 3;
     ggml_tensor * per = nullptr, * z_in = nullptr, * x_in = nullptr;
-    if (!mega_decode) {
+    if (expanded_path || (!mega_decode && !fused_op)) {
         per = ggml_reshape_3d(ctx, proj_static, per_head_size, H_ssm, n_tokens);
         // Split z, x, dt_raw, A_raw, trap_raw via views.
         z_in = ggml_view_3d(ctx, per, D_v, H_ssm, n_tokens,
@@ -3055,8 +3078,10 @@ static ggml_tensor * build_olala_m_mixer_real(
 
     // 2) Dynamic projection: ssm_in_dyn @ cur → (2·R·G·D_qk + num_angles, L),
     //    laid out as [B(R·G·D_qk) | C(R·G·D_qk) | angle(num_angles)] along ne[0].
-    ggml_tensor * proj_dyn = ggml_mul_mat(ctx, layer.ssm_in_dyn, cur);
-    ggml_set_name(proj_dyn, "m_proj_dyn");
+    if (proj_dyn == nullptr) {
+        proj_dyn = ggml_mul_mat(ctx, layer.ssm_in_dyn, cur);
+        ggml_set_name(proj_dyn, "m_proj_dyn");
+    }
     const int64_t BC_size = R * G * D_qk;
     ggml_tensor * B_flat = ggml_view_2d(ctx, proj_dyn, BC_size, n_tokens,
                                         proj_dyn->nb[1], /*off*/ 0);
@@ -3398,7 +3423,7 @@ post_recurrence:
         y = dump_m_stage(y, "06_kernel_out");
         // mixer_proj: (D_v · H, L) → (n_embd, L)
         ggml_tensor * y_flat = ggml_reshape_2d(ctx, y, D_v * H_ssm, n_tokens);
-        out = ggml_mul_mat(ctx, layer.wo, y_flat);
+        out = build_olala_mixer_out(ctx, layer.wo, y_flat);
         ggml_set_name(out, "m_out_proj");
     }
 
@@ -3609,7 +3634,7 @@ static ggml_tensor * build_olala_v_mixer(
         attn_out = ggml_reshape_3d(ctx, attn_out, head_dim, n_head, n_tokens);
 
         ggml_tensor * y_attn = ggml_olala_diff_gate(ctx, attn_out, lam, gs);
-        ggml_tensor * v_out  = ggml_mul_mat(ctx, layer.wo, y_attn);
+        ggml_tensor * v_out  = build_olala_mixer_out(ctx, layer.wo, y_attn);
         ggml_set_name(v_out, "v_out_proj");
         return v_out;
     }

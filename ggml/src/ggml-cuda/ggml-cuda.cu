@@ -65,6 +65,7 @@
 #include "ggml-cuda/device-alloc.cuh"
 #include "ggml-cuda/mamba3-mimo.cuh"
 #include "ggml-cuda/olala.cuh"
+#include "ggml-cuda/olala-mmv.cuh"
 #include "ggml-cuda/set.cuh"
 #include "ggml-cuda/set-rows.cuh"
 #include "ggml-cuda/pad_reflect_1d.cuh"
@@ -1919,6 +1920,9 @@ static bool ggml_cuda_olala_mmv_supported(const ggml_tensor * op) {
 
 // the same src1 times several weights, the rows of the results are concatenated
 static void ggml_cuda_op_olala_mmv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    if (ggml_cuda_olala_mmv_single(ctx, dst)) {
+        return;
+    }
     char * data = (char *) dst->data;
     for (int i = 1; i < GGML_MAX_SRC && dst->src[i] != nullptr; ++i) {
         ggml_tensor part = *dst;
