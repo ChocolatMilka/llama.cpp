@@ -66,6 +66,7 @@
 #include "ggml-cuda/mamba3-mimo.cuh"
 #include "ggml-cuda/olala.cuh"
 #include "ggml-cuda/olala-mmv.cuh"
+#include "ggml-cuda/olala-moe.cuh"
 #include "ggml-cuda/set.cuh"
 #include "ggml-cuda/set-rows.cuh"
 #include "ggml-cuda/pad_reflect_1d.cuh"
@@ -2478,6 +2479,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             break;
         case GGML_OP_GEODESIC:
             ggml_cuda_op_geodesic(ctx, dst);
+            break;
+        case GGML_OP_OLALA_MOE:
+            ggml_cuda_op_olala_moe(ctx, dst);
             break;
         case GGML_OP_OLALA_MMV:
             ggml_cuda_op_olala_mmv(ctx, dst);
@@ -5810,6 +5814,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_GEODESIC:
         case GGML_OP_OLALA_DIFF_GATE:
             return op->src[0]->type == GGML_TYPE_F32;
+        case GGML_OP_OLALA_MOE:
+            return ggml_cuda_olala_moe_supported(ggml_cuda_info().devices[dev_ctx->device].cc, op);
         case GGML_OP_OLALA_MMV:
             return ggml_cuda_olala_mmv_supported(op);
         case GGML_OP_OLALA_TPA_PREP:

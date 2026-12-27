@@ -3906,10 +3906,11 @@ llama_model_olala::graph::graph(const llama_model & model, const llm_graph_param
         // ubatch size (it processes pairs grouped by expert, fine for prefill too)
         const bool lazy_experts = model.can_prefetch.count(model.layers[il].ffn_up_exps) > 0 &&
                                   model.can_prefetch.count(model.layers[il].ffn_down_exps) > 0;
-        const bool metal_moe = olala_layer_metal && !lazy_experts && cur->ne[1] <= OLALA_METAL_MAX_TOKENS;
+        const bool gpu_moe = !lazy_experts &&
+            ((olala_layer_metal && cur->ne[1] <= OLALA_METAL_MAX_TOKENS) || (olala_layer_cuda && cur->ne[1] <= OLALA_CUDA_MAX_TOKENS));
         // (lazy experts on a GPU layer: the CPU fused op too - the only path that pages the experts in and out)
-        const bool use_moe_op = (olala_layer_cpu || metal_moe || lazy_experts) && !force_no_fused_moe && !olala_dump_dir() &&
-            (cur->ne[1] <= olala_fused_moe_max_tokens() || lazy_experts || metal_moe) &&
+        const bool use_moe_op = (olala_layer_cpu || gpu_moe || lazy_experts) && !force_no_fused_moe && !olala_dump_dir() &&
+            (cur->ne[1] <= olala_fused_moe_max_tokens() || lazy_experts || gpu_moe) &&
             !olala_tensor_repacked(model.layers[il].ffn_latent_down) &&
             !olala_tensor_repacked(model.layers[il].ffn_up_exps) &&
             !olala_tensor_repacked(model.layers[il].ffn_down_exps) &&
@@ -3931,9 +3932,9 @@ llama_model_olala::graph::graph(const llama_model & model, const llm_graph_param
                     model.layers[il].ffn_down_shexp,
                     (int) n_expert_used, hparams.expert_weights_scale,
                     lazy_experts ? olala_expert_cache_mib(model) : -1);
-            // a Metal layer whose weights the Metal kernels cannot read (e.g. Q5_K experts) takes the graph path below:
+            // a GPU layer whose weights the kernels cannot read (e.g. Q5_K experts) takes the graph path below:
             // the op would otherwise fall back to the CPU, one round trip per layer
-            if (metal_moe && !lazy_experts && !ggml_backend_dev_supports_op(olala_layer_dev, moe_op)) {
+            if (gpu_moe && !lazy_experts && !ggml_backend_dev_supports_op(olala_layer_dev, moe_op)) {
                 moe_op = nullptr;
             }
         }
