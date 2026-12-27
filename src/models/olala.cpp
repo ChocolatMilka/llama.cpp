@@ -72,6 +72,8 @@ static bool olala_state_bf16() { return olala_state_mode() != OLALA_STATE_F32; }
 static thread_local bool olala_layer_cpu = true;
 // the layer runs on the Metal backend, which implements GGML_OP_OLALA_MOE (3 dispatches)
 static thread_local bool olala_layer_metal = false;
+// the layer runs on the CUDA or the ROCm backend
+static thread_local bool olala_layer_cuda = false;
 static thread_local ggml_backend_dev_t olala_layer_dev = nullptr;
 
 // the Metal Olala kernels (fused MoE, TPA prep) are decode kernels: ubatches above this many tokens use the graph path
@@ -814,14 +816,20 @@ void llama_model_olala::load_arch_tensors(llama_model_loader & ml) {
         layer.ffn_exp_probs_b = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B,           i), { n_expert }, 0);
         layer.ffn_latent_down = create_tensor(tn(LLM_TENSOR_FFN_LATENT_DOWN, "weight", i), { n_embd, moe_n_embd }, 0);
         layer.ffn_latent_up   = create_tensor(tn(LLM_TENSOR_FFN_LATENT_UP,   "weight", i), { moe_n_embd, n_embd }, 0);
+        layer.ffn_up_shexp    = create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP,    "weight", i), { n_embd, ff_shexp }, 0);
+        layer.ffn_down_shexp  = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP,  "weight", i), { ff_shexp, n_embd }, 0);
+    }
+
+    // the routed experts are the least read weights: at the end of the buffer, they are the first to leave a full VRAM
+    for (int i = 0; i < n_layer; ++i) {
+        auto & layer = layers[i];
+
         layer.ffn_up_exps     = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,     "weight", i), { moe_n_embd, ff_exp, n_expert }, TENSOR_READ_LAZY);
         layer.ffn_down_exps   = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS,   "weight", i), { ff_exp, moe_n_embd, n_expert }, TENSOR_READ_LAZY);
         if (ml.lazy.has(layer.ffn_up_exps) && ml.lazy.has(layer.ffn_down_exps)) {
             can_prefetch.insert(layer.ffn_up_exps);
             can_prefetch.insert(layer.ffn_down_exps);
         }
-        layer.ffn_up_shexp    = create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP,    "weight", i), { n_embd, ff_shexp }, 0);
-        layer.ffn_down_shexp  = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP,  "weight", i), { ff_shexp, n_embd }, 0);
     }
 }
 
@@ -2951,9 +2959,9 @@ static ggml_tensor * build_olala_m_mixer_real(
                                        !olala_env_on("OLALA_M_COLSPLIT") && !olala_env_on("OLALA_NO_INPLACE_STATE");
     const bool state_inplace = inplace_env_ok && !olala_use_ggml_op() && olala_state_mode() == OLALA_STATE_F32;
     // GPU decode (one token per sequence) when every sequence reads its own cache row: the ggml op reads the state
-    // straight from the cache rows it then overwrites (the Metal serial kernel loads the whole state of a (head,
+    // straight from the cache rows it then overwrites (the Metal and CUDA serial kernels load the whole state of a (head,
     // sequence) before writing it), no gather copy.
-    const bool state_view = !state_inplace && inplace_env_ok && olala_use_ggml_op() && olala_layer_metal &&
+    const bool state_view = !state_inplace && inplace_env_ok && olala_use_ggml_op() && (olala_layer_metal || olala_layer_cuda) &&
                             olala_state_mode() == OLALA_STATE_F32 && n_tokens == (int64_t) gctx.ubatch.n_seqs &&
                             inp_rs->s_copy_ident;
     ggml_tensor * rs_states = nullptr, * rs_ids = nullptr;
@@ -3537,14 +3545,15 @@ static ggml_tensor * build_olala_v_mixer(
         return v_out;
     }
 
-    // Metal: the whole preparation in 3 ops (9 projections in one GEMV, TPA expand + token shift + norms + scalable softmax
+    // Metal and CUDA: the whole preparation in 3 ops (9 projections in one GEMV, TPA expand + token shift + norms + scalable softmax
     // + lambda + gate in one kernel, differential combine x gate in one kernel); the attention itself stays in build_attn.
     ggml_tensor * pr = nullptr;
-    if (olala_layer_metal && layer.attn_shift_k != nullptr && n_tokens <= OLALA_METAL_MAX_TOKENS) {
+    const bool use_tpa_prep = olala_layer_cuda || (olala_layer_metal && n_tokens <= OLALA_METAL_MAX_TOKENS);
+    if (use_tpa_prep && layer.attn_shift_k != nullptr) {
         ggml_tensor * wlist[9] = { layer.wq, layer.attn_wa_k, layer.attn_wa_v, layer.attn_wb_k, layer.attn_wb_v,
                                    layer.attn_shift_k, layer.attn_shift_v, layer.attn_lambda, layer.attn_gate };
         pr = ggml_olala_mmv(ctx, cur, wlist, 9);
-        // weights the Metal kernel cannot read (e.g. mixed types): the portable path below, not a CPU round trip
+        // weights the kernel cannot read (e.g. mixed types): the portable path below, not a CPU round trip
         if (!ggml_backend_dev_supports_op(olala_layer_dev, pr)) {
             pr = nullptr;
         }
@@ -3832,9 +3841,10 @@ llama_model_olala::graph::graph(const llama_model & model, const llm_graph_param
             static const bool force_portable = olala_env_on("OLALA_PORTABLE");
             olala_layer_cpu = !force_portable &&
                 (dev == nullptr || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU);
-            olala_layer_metal = !force_portable && dev != nullptr &&
-                ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU &&
-                strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "MTL") == 0;
+            const bool is_gpu = !force_portable && dev != nullptr && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU;
+            const char * reg_name = is_gpu ? ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)) : "";
+            olala_layer_metal = strcmp(reg_name, "MTL") == 0;
+            olala_layer_cuda  = strcmp(reg_name, "CUDA") == 0 || strcmp(reg_name, "ROCm") == 0;
         }
 
         // Optional per-block dump for HF↔llama.cpp comparison, gated on OLALA_DUMP_DIR.
@@ -3913,7 +3923,7 @@ llama_model_olala::graph::graph(const llama_model & model, const llm_graph_param
             // single bf16 cast here can flip which experts get selected. Force fp32
             // on the input so the matmul output is fp32 and build_moe_ffn's
             // downstream sigmoid + bias + top-k operate on fp32 values.
-            ggml_tensor * cur_f32 = ggml_cont(ctx0, ggml_cast(ctx0, cur, GGML_TYPE_F32));
+            ggml_tensor * cur_f32 = cur->type == GGML_TYPE_F32 ? cur : ggml_cont(ctx0, ggml_cast(ctx0, cur, GGML_TYPE_F32));
             ggml_tensor * router_logits = build_lora_mm(model.layers[il].ffn_gate_inp, cur_f32);
             cb(router_logits, "moe_router_logits", il);
             // Optional dump of the top-k selection for HF↔llama.cpp router comparison.

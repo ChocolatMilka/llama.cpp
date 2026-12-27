@@ -839,6 +839,9 @@ static __global__ void mul_mat_vec_q(
                                 break;
                         }
                     }
+                    if (fusion.relu_sqr) {
+                        result = result > 0.0f ? result*result : 0.0f;
+                    }
                 }
                 dst[j*stride_col_dst + i] = result;
             }
@@ -993,6 +996,9 @@ static __global__ void mul_mat_vec_q_moe(
                         break;
                 }
             }
+            if (fusion.relu_sqr) {
+                result = result > 0.0f ? result*result : 0.0f;
+            }
         }
         dst[channel_dst*stride_channel_dst + token_idx*stride_col_dst + row0 + threadIdx.x] = result;
     }
@@ -1027,7 +1033,7 @@ static void mul_mat_vec_q_switch_fusion(
         const uint32_t ids_stride, cudaStream_t stream) {
 
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
-                            fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
+                            fusion.x_scale != nullptr || fusion.gate_scale != nullptr || fusion.relu_sqr;
     if constexpr (c_ncols_dst == 1) {
         if (has_fusion) {
             const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream);
@@ -1064,7 +1070,7 @@ static void mul_mat_vec_q_moe_launch(
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
 
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
-                            fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
+                            fusion.x_scale != nullptr || fusion.gate_scale != nullptr || fusion.relu_sqr;
 
     if (has_fusion) {
         ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, ds_f32, rows_per_block, true>, launch_params,
@@ -1523,6 +1529,7 @@ void ggml_cuda_mul_mat_vec_q(
         }
         fusion_local.glu_op = fusion->glu_op;
         fusion_local.glu_limit = fusion->glu_limit;
+        fusion_local.relu_sqr = fusion->relu_sqr;
     }
 
     // If src0 is a temporary compute buffer, clear any potential padding.
@@ -1537,12 +1544,17 @@ void ggml_cuda_mul_mat_vec_q(
     }
 
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
-    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
-    {
+    const size_t  src1_q8_1_size = ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1;
+    const bool    use_cache      = ctx.curr_stream_no == 0 && src1_q8_1_size <= ggml_cuda_q8_1_cache::slot_size;
+
+    ggml_cuda_pool_alloc<char> src1_q8_1_pool(ctx.pool());
+    bool   src1_ready = false;
+    char * src1_q8_1  = use_cache ? ctx.q8_1_cache.get(src1, ds_f32, ctx.device, src1_ready) : src1_q8_1_pool.alloc(src1_q8_1_size);
+    if (!src1_ready) {
         const int64_t s11 = src1->nb[1] / ts_src1;
         const int64_t s12 = src1->nb[2] / ts_src1;
         const int64_t s13 = src1->nb[3] / ts_src1;
-        quantize_row_q8_1_cuda(src1_d, nullptr, src1_q8_1.get(), src0->type, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream, ds_f32);
+        quantize_row_q8_1_cuda(src1_d, nullptr, src1_q8_1, src0->type, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream, ds_f32);
     }
 
     const int64_t s01 = src0->nb[1] / ts_src0;
@@ -1568,7 +1580,7 @@ void ggml_cuda_mul_mat_vec_q(
     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
 
     mul_mat_vec_q_switch_type(
-        src0->data, src0->type, src1_q8_1.get(), ids_d, fusion_local, dst_d, ne00,
+        src0->data, src0->type, src1_q8_1, ids_d, fusion_local, dst_d, ne00,
         ne01,              ncols_dst,     s01, stride_col_y,     stride_col_dst,
         ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
         ne03,              ne3,           s03, s13,              s3,               ids_stride, stream, ds_f32);

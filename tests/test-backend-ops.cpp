@@ -5917,6 +5917,56 @@ struct test_mul_mat_id_w4a4 : public test_mul_mat_id {
     }
 };
 
+// GGML_OP_MUL_MAT or GGML_OP_MUL_MAT_ID + relu^2 or GGML_OP_ADD (fused operation)
+struct test_mul_mat_out_fusion : public test_case {
+    const ggml_type type;
+    const bool moe;
+    const bool add;
+    const int64_t n;
+    const ggml_prec prec;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_OUT_FUSION";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override { return 5e-4; }
+
+    std::string vars() override {
+        return VARS_TO_STR5(type, moe, add, n, prec);
+    }
+
+    test_mul_mat_out_fusion(ggml_type type, bool moe, bool add, int64_t n, ggml_prec prec)
+        : type(type), moe(moe), add(add), n(n), prec(prec) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * out;
+        if (moe) {
+            ggml_tensor * as  = ggml_new_tensor_3d(ctx, type, 256, 96, 16);
+            ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 16, n);
+            ggml_tensor * x   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 256, 1, n);
+            out = ggml_mul_mat_id(ctx, as, x, ggml_view_2d(ctx, ids, 4, n, ids->nb[1], 0));
+        } else {
+            ggml_tensor * a = ggml_new_tensor_2d(ctx, type, 256, 96);
+            ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, n);
+            out = ggml_mul_mat(ctx, a, x);
+        }
+        if (prec != GGML_PREC_DEFAULT) {
+            ggml_prec_set_src(out, prec, 1);
+        }
+        if (add) {
+            return ggml_add(ctx, ggml_new_tensor(ctx, GGML_TYPE_F32, 4, out->ne), out);
+        }
+        return ggml_sqr(ctx, ggml_relu(ctx, out));
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        init_mul_mat_id_tensors(ctx, 16);
+    }
+};
+
 // GGML_OP_MUL_MAT_ID + GGML_OP_ADD or GGML_OP_MUL
 struct test_mul_mat_id_fusion : public test_case {
     const ggml_type type_a;
@@ -9787,6 +9837,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // fused mul_mat + relu^2, mul_mat + add
+    for (ggml_type type : { GGML_TYPE_Q5_K, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0 }) {
+        for (ggml_prec prec : { GGML_PREC_DEFAULT, GGML_PREC_BF16 }) {
+            for (int64_t n : { 1, 3, 64 }) {
+                test_cases.emplace_back(new test_mul_mat_out_fusion(type, false, false, n, prec));
+                test_cases.emplace_back(new test_mul_mat_out_fusion(type, false, true,  n, prec));
+                test_cases.emplace_back(new test_mul_mat_out_fusion(type, true,  false, n, prec));
+            }
+        }
+    }
+
     // fused relu + sqr (squared ReLU)
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
         test_cases.emplace_back(new test_relu_sqr(type, { 128, 2, 2, 2 }));
@@ -12006,10 +12067,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (ggml_type t : { GGML_TYPE_Q5_K, GGML_TYPE_Q6_K }) { // q5_k_m files
         test_cases.emplace_back(new test_olala_mmv(t, 1536, 1));
         test_cases.emplace_back(new test_olala_mmv(t, 1536, 5));
+        test_cases.emplace_back(new test_olala_mmv(t, 1536, 64));
     }
     test_cases.emplace_back(new test_olala_tpa_prep(48, 12, 4, 128, 1, 1));   // decode
     test_cases.emplace_back(new test_olala_tpa_prep(48, 12, 4, 128, 4, 4));   // batched decode
     test_cases.emplace_back(new test_olala_tpa_prep(48, 12, 4, 128, 6, 2));   // 3 tokens per sequence (in-batch shift)
+    test_cases.emplace_back(new test_olala_tpa_prep(48, 12, 4, 128, 64, 1));  // prefill
     test_cases.emplace_back(new test_olala_tpa_prep(8, 2, 3, 64, 5, 1));      // small dims, gate not divisible by H
     test_cases.emplace_back(new test_olala_tpa_prep(48, 12, 4, 128, 1, 1, true)); // factored
     test_cases.emplace_back(new test_olala_tpa_prep(48, 12, 4, 128, 6, 2, true));
@@ -12097,6 +12160,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 // Test cases for performance evaluation: should be representative of real-world use cases
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+
+    // Olala: decode, short and full ubatch
+    for (int64_t n_tok : { 1, 32, 512 }) {
+        test_cases.emplace_back(new test_mamba3_mimo(128, 4, 64, 48, n_tok, 1));
+    }
 
     // Olala factored TPA attention, decode of one sequence (contiguous cells), and the full-cache equivalent
     // (flash_attn_ext, 12 kv heads x GQA 4, softcap 150)

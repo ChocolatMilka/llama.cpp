@@ -431,6 +431,10 @@ If your GPU is not officially supported you can use the environment variable [`H
 
 On Linux it is possible to use unified memory architecture (UMA) to share main memory between the CPU and integrated GPU by setting environment variable `GGML_CUDA_ENABLE_UNIFIED_MEMORY=1`. However, this hurts performance for non-integrated GPUs (but enables working with integrated GPUs).
 
+### Full VRAM on Windows
+
+When the VRAM is full, Windows moves the last allocations to system memory: the KV cache and the compute buffers, which are read for every token. Set `GGML_CUDA_RESERVE_MB` to the size of these buffers (they are printed at startup) to allocate them before the weights. The end of the weights is moved instead.
+
 ## Vulkan
 
 ### For Windows Users:

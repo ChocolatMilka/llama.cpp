@@ -22,6 +22,8 @@
 #endif
 #include "ggml-common.h"
 
+#include "q8-1-cache.cuh"
+
 #include <array>
 #include <algorithm>
 #include <cassert>
@@ -1455,6 +1457,8 @@ struct ggml_backend_cuda_context {
 
     int curr_stream_no = 0;
 
+    ggml_cuda_q8_1_cache q8_1_cache;
+
 #ifdef USE_CUDA_GRAPH
     // Map from first_node_ptr to cuda_graph - allows multiple graphs per context
     // when the computation is split across CPU/GPU (e.g., with --n-cpu-moe)
@@ -1571,6 +1575,7 @@ struct ggml_cuda_mm_fusion_args_host {
     const ggml_tensor * gate_scale = nullptr;
     ggml_glu_op glu_op;
     float glu_limit = 0.0f;
+    bool relu_sqr = false; // relu(x)^2, not with a gate
 };
 struct ggml_cuda_mm_fusion_args_device {
     const void * x_bias = nullptr;
@@ -1580,6 +1585,7 @@ struct ggml_cuda_mm_fusion_args_device {
     const void * gate_scale = nullptr;
     ggml_glu_op glu_op;
     float glu_limit = 0.0f;
+    bool relu_sqr = false; // relu(x)^2, not with a gate
 };
 
 struct ggml_cuda_kernel_launch_params {
