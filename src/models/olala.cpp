@@ -816,14 +816,20 @@ void llama_model_olala::load_arch_tensors(llama_model_loader & ml) {
         layer.ffn_exp_probs_b = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B,           i), { n_expert }, 0);
         layer.ffn_latent_down = create_tensor(tn(LLM_TENSOR_FFN_LATENT_DOWN, "weight", i), { n_embd, moe_n_embd }, 0);
         layer.ffn_latent_up   = create_tensor(tn(LLM_TENSOR_FFN_LATENT_UP,   "weight", i), { moe_n_embd, n_embd }, 0);
+        layer.ffn_up_shexp    = create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP,    "weight", i), { n_embd, ff_shexp }, 0);
+        layer.ffn_down_shexp  = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP,  "weight", i), { ff_shexp, n_embd }, 0);
+    }
+
+    // the routed experts are the least read weights: at the end of the buffer, they are the first to leave a full VRAM
+    for (int i = 0; i < n_layer; ++i) {
+        auto & layer = layers[i];
+
         layer.ffn_up_exps     = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,     "weight", i), { moe_n_embd, ff_exp, n_expert }, TENSOR_READ_LAZY);
         layer.ffn_down_exps   = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS,   "weight", i), { ff_exp, moe_n_embd, n_expert }, TENSOR_READ_LAZY);
         if (ml.lazy.has(layer.ffn_up_exps) && ml.lazy.has(layer.ffn_down_exps)) {
             can_prefetch.insert(layer.ffn_up_exps);
             can_prefetch.insert(layer.ffn_down_exps);
         }
-        layer.ffn_up_shexp    = create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP,    "weight", i), { n_embd, ff_shexp }, 0);
-        layer.ffn_down_shexp  = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP,  "weight", i), { ff_shexp, n_embd }, 0);
     }
 }
 
