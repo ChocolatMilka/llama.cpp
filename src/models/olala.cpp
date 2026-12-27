@@ -3539,14 +3539,15 @@ static ggml_tensor * build_olala_v_mixer(
         return v_out;
     }
 
-    // Metal: the whole preparation in 3 ops (9 projections in one GEMV, TPA expand + token shift + norms + scalable softmax
+    // Metal and CUDA: the whole preparation in 3 ops (9 projections in one GEMV, TPA expand + token shift + norms + scalable softmax
     // + lambda + gate in one kernel, differential combine x gate in one kernel); the attention itself stays in build_attn.
     ggml_tensor * pr = nullptr;
-    if (olala_layer_metal && layer.attn_shift_k != nullptr && n_tokens <= OLALA_METAL_MAX_TOKENS) {
+    const bool use_tpa_prep = olala_layer_cuda || (olala_layer_metal && n_tokens <= OLALA_METAL_MAX_TOKENS);
+    if (use_tpa_prep && layer.attn_shift_k != nullptr) {
         ggml_tensor * wlist[9] = { layer.wq, layer.attn_wa_k, layer.attn_wa_v, layer.attn_wb_k, layer.attn_wb_v,
                                    layer.attn_shift_k, layer.attn_shift_v, layer.attn_lambda, layer.attn_gate };
         pr = ggml_olala_mmv(ctx, cur, wlist, 9);
-        // weights the Metal kernel cannot read (e.g. mixed types): the portable path below, not a CPU round trip
+        // weights the kernel cannot read (e.g. mixed types): the portable path below, not a CPU round trip
         if (!ggml_backend_dev_supports_op(olala_layer_dev, pr)) {
             pr = nullptr;
         }

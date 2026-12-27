@@ -12006,10 +12006,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (ggml_type t : { GGML_TYPE_Q5_K, GGML_TYPE_Q6_K }) { // q5_k_m files
         test_cases.emplace_back(new test_olala_mmv(t, 1536, 1));
         test_cases.emplace_back(new test_olala_mmv(t, 1536, 5));
+        test_cases.emplace_back(new test_olala_mmv(t, 1536, 64));
     }
     test_cases.emplace_back(new test_olala_tpa_prep(48, 12, 4, 128, 1, 1));   // decode
     test_cases.emplace_back(new test_olala_tpa_prep(48, 12, 4, 128, 4, 4));   // batched decode
     test_cases.emplace_back(new test_olala_tpa_prep(48, 12, 4, 128, 6, 2));   // 3 tokens per sequence (in-batch shift)
+    test_cases.emplace_back(new test_olala_tpa_prep(48, 12, 4, 128, 64, 1));  // prefill
     test_cases.emplace_back(new test_olala_tpa_prep(8, 2, 3, 64, 5, 1));      // small dims, gate not divisible by H
     test_cases.emplace_back(new test_olala_tpa_prep(48, 12, 4, 128, 1, 1, true)); // factored
     test_cases.emplace_back(new test_olala_tpa_prep(48, 12, 4, 128, 6, 2, true));

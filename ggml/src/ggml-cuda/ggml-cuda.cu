@@ -63,6 +63,7 @@
 #include "ggml-cuda/gated_delta_net.cuh"
 #include "ggml-cuda/dsv4-hc.cuh"
 #include "ggml-cuda/mamba3-mimo.cuh"
+#include "ggml-cuda/olala.cuh"
 #include "ggml-cuda/set.cuh"
 #include "ggml-cuda/set-rows.cuh"
 #include "ggml-cuda/pad_reflect_1d.cuh"
@@ -1931,6 +1932,34 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
 }
 
+static bool ggml_cuda_olala_mmv_supported(const ggml_tensor * op) {
+    const bool is_vec = op->src[0]->ne[1] == 1;
+    for (int i = 1; i < GGML_MAX_SRC && op->src[i] != nullptr; ++i) {
+        const ggml_type type = op->src[i]->type;
+        // only these kernels can write rows that are not contiguous
+        const bool quant = ggml_cuda_mmvq_has_f32_scale(type) && ggml_cuda_mmq_has_f32_scale(type);
+        const bool vec_f = is_vec && (type == GGML_TYPE_F32 || type == GGML_TYPE_F16 || type == GGML_TYPE_BF16);
+        if (!quant && !vec_f) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// the same src1 times several weights, the rows of the results are concatenated
+static void ggml_cuda_op_olala_mmv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    char * data = (char *) dst->data;
+    for (int i = 1; i < GGML_MAX_SRC && dst->src[i] != nullptr; ++i) {
+        ggml_tensor part = *dst;
+        part.op    = GGML_OP_MUL_MAT;
+        part.ne[0] = dst->src[i]->ne[1];
+        part.data  = data;
+        ggml_prec_set_src(&part, GGML_PREC_BF16, 1);
+        ggml_cuda_mul_mat(ctx, dst->src[i], dst->src[0], &part);
+        data += ggml_row_size(part.type, part.ne[0]);
+    }
+}
+
 // returns true when ggml_cuda_mul_mat_id takes the fallback path that requires stream synchronization
 // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
 static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int cc) {
@@ -2474,6 +2503,15 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             break;
         case GGML_OP_GEODESIC:
             ggml_cuda_op_geodesic(ctx, dst);
+            break;
+        case GGML_OP_OLALA_MMV:
+            ggml_cuda_op_olala_mmv(ctx, dst);
+            break;
+        case GGML_OP_OLALA_TPA_PREP:
+            ggml_cuda_op_olala_tpa_prep(ctx, dst);
+            break;
+        case GGML_OP_OLALA_DIFF_GATE:
+            ggml_cuda_op_olala_diff_gate(ctx, dst);
             break;
         case GGML_OP_RWKV_WKV7:
             ggml_cuda_op_rwkv_wkv7(ctx, dst);
@@ -5772,7 +5810,12 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return op->src[0]->type == GGML_TYPE_F32 && op->src[8] == nullptr && op->src[4]->ne[1] <= 8 &&
                 (op->src[4]->ne[1] & (op->src[4]->ne[1] - 1)) == 0;
         case GGML_OP_GEODESIC:
+        case GGML_OP_OLALA_DIFF_GATE:
             return op->src[0]->type == GGML_TYPE_F32;
+        case GGML_OP_OLALA_MMV:
+            return ggml_cuda_olala_mmv_supported(op);
+        case GGML_OP_OLALA_TPA_PREP:
+            return ggml_cuda_olala_tpa_prep_supported(op);
         case GGML_OP_FLASH_ATTN_EXT:
             return ggml_cuda_flash_attn_ext_supported(dev_ctx->device, op);
         case GGML_OP_CROSS_ENTROPY_LOSS:
