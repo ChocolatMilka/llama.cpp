@@ -1921,7 +1921,7 @@ static bool ggml_cuda_olala_mmv_supported(const ggml_tensor * op) {
 
 // the same src1 times several weights, the rows of the results are concatenated
 static void ggml_cuda_op_olala_mmv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    if (ggml_cuda_olala_mmv_single(ctx, dst)) {
+    if (ggml_cuda_olala_mmv_single(ctx, dst) || ggml_cuda_olala_mmv_batch(ctx, dst)) {
         return;
     }
     char * data = (char *) dst->data;
