@@ -458,8 +458,20 @@ static __global__ void quantize_mmq_mxfp4(const float * __restrict__ x,
     GGML_UNUSED(n_expert_used);
 }
 
+template <mmq_q8_1_ds_layout ds_layout>
+static __device__ __forceinline__ void write_q8_1_ds(void * dst, const float d, const float sum, const uint32_t bs) {
+    if constexpr (ds_layout == MMQ_Q8_1_DS_LAYOUT_DS4) {
+        *(half2 *) dst = make_half2(d, sum);
+    } else if constexpr (ds_layout == MMQ_Q8_1_DS_LAYOUT_BS4) {
+        *(uint32_t *) dst = bs;
+    } else {
+        *(float *) dst = d;
+    }
+}
+
 // scatter: grid over tokens, quantize once, write to all the token's compact rows
-template <mmq_q8_1_ds_layout ds_layout, bool scatter>
+// by_sub_block: see quantize.cuh
+template <mmq_q8_1_ds_layout ds_layout, bool scatter, bool by_sub_block>
 static __global__ void quantize_mmq_q8_1(
         const float * __restrict__ x, const int32_t * __restrict__ ids, void * __restrict__ vy,
         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
@@ -506,7 +518,7 @@ static __global__ void quantize_mmq_q8_1(
         amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, WARP_SIZE));
     }
 
-    float sum;
+    float sum = 0.0f;
     if (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4 && ds_layout != MMQ_Q8_1_DS_LAYOUT_BS4) {
         sum = xi.x + xi.y + xi.z + xi.w;
 
@@ -554,6 +566,16 @@ static __global__ void quantize_mmq_q8_1(
             ib = ib0 + k_block*ne1 + blockIdx.x;
         }
 
+        if constexpr (by_sub_block) {
+            // 4 rows of ne1 blocks instead of ne1 blocks of 4 sub-blocks
+            block_q8_1 * ys = (block_q8_1 *) vy + ib + (3*k_block + iqs/QK8_1)*ne1;
+            ((char4 *) ys->qs)[(iqs % QK8_1)/4] = q;
+            if (iqs % QK8_1 == 0) {
+                write_q8_1_ds<ds_layout>(ys, d, sum, bs);
+            }
+            continue;
+        }
+
         // Write back 4 int8 values as a single 32 bit value for better memory bandwidth:
         char4 * yqs4 = (char4 *) y[ib].qs;
         yqs4[iqs/4] = q;
@@ -566,13 +588,7 @@ static __global__ void quantize_mmq_q8_1(
                 }
             }
         } else if (iqs % 32 == 0) {
-            if (ds_layout == MMQ_Q8_1_DS_LAYOUT_DS4) {
-                y[ib].ds4[iqs/32] = make_half2(d, sum);
-            } else if (ds_layout == MMQ_Q8_1_DS_LAYOUT_BS4) {
-                y[ib].bs4[iqs/32] = bs;
-            } else {
-                y[ib].d4[iqs/32]  = d;
-            }
+            write_q8_1_ds<ds_layout>(&y[ib].d4[iqs/32], d, sum, bs);
         }
     }
     GGML_UNUSED(n_expert_used);
@@ -599,72 +615,55 @@ void quantize_row_q8_1_cuda(
     GGML_UNUSED(type_src0);
 }
 
+template <bool scatter, bool by_sub_block>
+static auto get_quantize_mmq_q8_1_kernel(const mmq_q8_1_ds_layout ds_layout) {
+    switch (ds_layout) {
+        case MMQ_Q8_1_DS_LAYOUT_D4:
+            return quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_D4, scatter, by_sub_block>;
+        case MMQ_Q8_1_DS_LAYOUT_DS4:
+            return quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_DS4, scatter, by_sub_block>;
+        case MMQ_Q8_1_DS_LAYOUT_BS4:
+            return quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_BS4, scatter, by_sub_block>;
+        case MMQ_Q8_1_DS_LAYOUT_D2S6:
+            GGML_ASSERT(!by_sub_block);
+            return quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_D2S6, scatter, false>;
+        default:
+            GGML_ABORT("fatal error");
+    }
+}
+
 void quantize_mmq_q8_1_cuda(
         const float * x, const int32_t * ids, void * vy, const ggml_type type_src0,
         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
-        const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3, cudaStream_t stream) {
+        const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3, cudaStream_t stream, const bool by_sub_block) {
     GGML_ASSERT(ne00 % 4 == 0);
     GGML_ASSERT(ne0 % QK8_1_MMQ == 0);
+    GGML_ASSERT(!by_sub_block || ne2*ne3 == 1);
 
     // ne1 tends to assume the highest values, therefore use it as the "x" dimension of the CUDA grid:
     const int64_t block_num_y = (ne0 + 4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ - 1) / (4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ);
     const dim3 num_blocks(ne1, block_num_y, ne2*ne3);
     const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 1, 1);
-    switch (mmq_get_q8_1_ds_layout(type_src0)) {
-        case MMQ_Q8_1_DS_LAYOUT_D4:
-            quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_D4, false>
-                <<<num_blocks, block_size, 0, stream>>>(x, ids, vy, ne00, s01, s02, s03, ne0, ne1, ne2, /*n_expert_used=*/0);
-            break;
-        case MMQ_Q8_1_DS_LAYOUT_DS4:
-            quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_DS4, false>
-                <<<num_blocks, block_size, 0, stream>>>(x, ids, vy, ne00, s01, s02, s03, ne0, ne1, ne2, /*n_expert_used=*/0);
-            break;
-        case MMQ_Q8_1_DS_LAYOUT_BS4:
-            quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_BS4, false>
-                <<<num_blocks, block_size, 0, stream>>>(x, ids, vy, ne00, s01, s02, s03, ne0, ne1, ne2, /*n_expert_used=*/0);
-            break;
-        case MMQ_Q8_1_DS_LAYOUT_D2S6:
-            quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_D2S6, false>
-                <<<num_blocks, block_size, 0, stream>>>(x, ids, vy, ne00, s01, s02, s03, ne0, ne1, ne2, /*n_expert_used=*/0);
-            break;
-        default:
-            GGML_ABORT("fatal error");
-            break;
-    }
+    const mmq_q8_1_ds_layout ds_layout = mmq_get_q8_1_ds_layout(type_src0);
+    const auto kernel = by_sub_block ? get_quantize_mmq_q8_1_kernel<false, true>(ds_layout) : get_quantize_mmq_q8_1_kernel<false, false>(ds_layout);
+    kernel<<<num_blocks, block_size, 0, stream>>>(x, ids, vy, ne00, s01, s02, s03, ne0, ne1, ne2, /*n_expert_used=*/0);
 }
 
 // scatter=true reuses the quant kernel: grid over tokens, ids = inverse map (token slot -> compact row)
 void quantize_scatter_mmq_q8_1_cuda(
         const float * x, const int32_t * ids_src1_inv, void * vy, const ggml_type type_src0,
         const int64_t ne00, const int64_t stride_token, const int64_t ne0,
-        const int64_t n_tokens, const int64_t nrows_dst, const int n_expert_used, cudaStream_t stream) {
+        const int64_t n_tokens, const int64_t nrows_dst, const int n_expert_used, cudaStream_t stream, const bool by_sub_block) {
     GGML_ASSERT(ne00 % 4 == 0);
     GGML_ASSERT(ne0 % QK8_1_MMQ == 0);
 
     const int64_t block_num_y = (ne0 + 4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ - 1) / (4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ);
     const dim3 num_blocks(n_tokens, block_num_y, 1);
     const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 1, 1);
-    switch (mmq_get_q8_1_ds_layout(type_src0)) {
-        case MMQ_Q8_1_DS_LAYOUT_D4:
-            quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_D4, true><<<num_blocks, block_size, 0, stream>>>(
-                x, ids_src1_inv, vy, ne00, /*s01=*/0, /*s02=*/stride_token, /*s03=*/0, ne0, /*ne1=*/(int) nrows_dst, /*ne2=*/1, n_expert_used);
-            break;
-        case MMQ_Q8_1_DS_LAYOUT_DS4:
-            quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_DS4, true><<<num_blocks, block_size, 0, stream>>>(
-                x, ids_src1_inv, vy, ne00, /*s01=*/0, /*s02=*/stride_token, /*s03=*/0, ne0, /*ne1=*/(int) nrows_dst, /*ne2=*/1, n_expert_used);
-            break;
-        case MMQ_Q8_1_DS_LAYOUT_BS4:
-            quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_BS4, true><<<num_blocks, block_size, 0, stream>>>(
-                x, ids_src1_inv, vy, ne00, /*s01=*/0, /*s02=*/stride_token, /*s03=*/0, ne0, /*ne1=*/(int) nrows_dst, /*ne2=*/1, n_expert_used);
-            break;
-        case MMQ_Q8_1_DS_LAYOUT_D2S6:
-            quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_D2S6, true><<<num_blocks, block_size, 0, stream>>>(
-                x, ids_src1_inv, vy, ne00, /*s01=*/0, /*s02=*/stride_token, /*s03=*/0, ne0, /*ne1=*/(int) nrows_dst, /*ne2=*/1, n_expert_used);
-            break;
-        default:
-            GGML_ABORT("fatal error");
-            break;
-    }
+    const mmq_q8_1_ds_layout ds_layout = mmq_get_q8_1_ds_layout(type_src0);
+    const auto kernel = by_sub_block ? get_quantize_mmq_q8_1_kernel<true, true>(ds_layout) : get_quantize_mmq_q8_1_kernel<true, false>(ds_layout);
+    kernel<<<num_blocks, block_size, 0, stream>>>(
+        x, ids_src1_inv, vy, ne00, /*s01=*/0, /*s02=*/stride_token, /*s03=*/0, ne0, /*ne1=*/(int) nrows_dst, /*ne2=*/1, n_expert_used);
 }
 
 // scatter=true reuses the quant kernels: grid over tokens, ids = inverse map (token slot -> compact row)
