@@ -2,5 +2,10 @@
 
 #include "common.cuh"
 
-// GGML_OP_OLALA_MMV in a single launch for a few tokens, returns false if it does not support the GPU, the shape or the types
+// Faster versions of GGML_OP_OLALA_MMV, they return false if they do not support the GPU, the shape or the types.
+
+// a few tokens: all the products in a single launch
 bool ggml_cuda_olala_mmv_single(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
+// more tokens: x is quantized once for all the products
+bool ggml_cuda_olala_mmv_batch(ggml_backend_cuda_context & ctx, ggml_tensor * dst);

@@ -11138,6 +11138,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_0, GGML_TYPE_F32, 32, 2, false, 2880, 32, 2880));
 
+    // kernels that read src1 by groups of columns and src0 by groups of rows: incomplete groups, several blocks per row,
+    // experts without tokens (64 experts) and with more tokens than a group (4 experts, 1024 tokens)
+    for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0}) {
+        for (int n : {17, 29, 300}) {
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 50, n, 1024, {1, 1}, {1, 1}));
+        }
+        for (bool b : {false, true}) {
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 64, 2, b, 50,   17, 1024));
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 64, 6, b, 50,  300, 1024));
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32,  4, 2, b, 50, 1024, 1024));
+        }
+        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 8, 2, false, 50, 100, 512, 1.0f, 64));
+    }
+
     // multiple blocks per row: exercises the block-stride loop and the
     // per-expert base offset, which k == 256 alone leaves untested
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_TQ1_0, GGML_TYPE_F32, 28, 10, false, 1024, 1, 4096));
@@ -12069,6 +12083,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_olala_mmv(t, 1536, 5));
         test_cases.emplace_back(new test_olala_mmv(t, 1536, 64));
     }
+    test_cases.emplace_back(new test_olala_mmv(GGML_TYPE_Q8_0, 384, 100, { 64, 8, 200 }));
     test_cases.emplace_back(new test_olala_tpa_prep(48, 12, 4, 128, 1, 1));   // decode
     test_cases.emplace_back(new test_olala_tpa_prep(48, 12, 4, 128, 4, 4));   // batched decode
     test_cases.emplace_back(new test_olala_tpa_prep(48, 12, 4, 128, 6, 2));   // 3 tokens per sequence (in-batch shift)

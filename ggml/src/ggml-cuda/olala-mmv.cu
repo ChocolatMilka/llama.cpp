@@ -1,5 +1,7 @@
 #include "olala-mmv.cuh"
 #include "olala-row-dot.cuh"
+#include "mmq-regs.cuh"
+#include "quantize.cuh"
 
 static constexpr int MAX_PARTS = GGML_MAX_SRC - 1;
 
@@ -62,6 +64,45 @@ bool ggml_cuda_olala_mmv_single(ggml_backend_cuda_context & ctx, ggml_tensor * d
 
     const dim3 grid((P.n_rows + OLALA_N_WARPS - 1)/OLALA_N_WARPS, x->ne[1]);
     olala_mmv<<<grid, OLALA_N_THREADS, 0, ctx.stream()>>>(P);
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
+bool ggml_cuda_olala_mmv_batch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * x = dst->src[0];
+    const ggml_type  type = dst->src[1]->type;
+    const int          cc = ggml_cuda_info().devices[ctx.device].cc;
+    for (int i = 0; i < MAX_PARTS && dst->src[1 + i] != nullptr; ++i) {
+        const ggml_tensor * w = dst->src[1 + i];
+        if (w->type != type || !ggml_cuda_mmq_regs_supported(w, x, nullptr, cc)) {
+            return false;
+        }
+    }
+
+    const int64_t n_embd   = x->ne[0];
+    const int64_t n_tokens = x->ne[1];
+    const int64_t n_padded = GGML_PAD(n_embd, MATRIX_ROW_PADDING);
+
+    ggml_cuda_pool_alloc<char> x_q(ctx.pool(), n_tokens*n_padded/QK8_1*sizeof(block_q8_1) + MMQ_REGS_SRC1_PADDING);
+    quantize_mmq_q8_1_cuda((const float *) x->data, nullptr, x_q.get(), type, n_embd, /*s01 =*/ n_embd, 0, 0,
+                           n_padded, n_tokens, 1, 1, ctx.stream(), /*by_sub_block =*/ true);
+
+    mmq_args args = {};
+    args.type_x      = type;
+    args.y           = (const int *) x_q.get();
+    args.dst         = (float *) dst->data;
+    args.ncols_x     = n_embd;
+    args.ncols_y     = n_tokens;
+    args.nrows_dst   = dst->ne[0];
+    args.nchannels_x = 1;
+    for (int i = 0; i < MAX_PARTS && dst->src[1 + i] != nullptr; ++i) {
+        const ggml_tensor * w = dst->src[1 + i];
+        args.x            = (const char *) w->data;
+        args.nrows_x      = w->ne[1];
+        args.stride_row_x = w->nb[1]/ggml_type_size(type);
+        ggml_cuda_mul_mat_q_regs(args, ctx.stream());
+        args.dst += w->ne[1];
+    }
     CUDA_CHECK(cudaGetLastError());
     return true;
 }
