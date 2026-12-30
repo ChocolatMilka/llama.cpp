@@ -49,5 +49,6 @@ static __device__ __forceinline__ float m3_wrap(float a) {
     return a - 6.283185307179586f*rintf(a*0.15915494309189535f);
 }
 
-// kernel for AMD GPUs, returns false if it does not support the GPU or the shape
+// kernels for AMD GPUs, return false if they do not support the GPU or the shape
 bool ggml_cuda_mamba3_mimo_regs(const m3_params & P, cudaStream_t stream);
+bool ggml_cuda_mamba3_mimo_batch(ggml_backend_cuda_context & ctx, const m3_params & P);
