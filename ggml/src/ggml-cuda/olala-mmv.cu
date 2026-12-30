@@ -14,9 +14,9 @@ struct olala_mmv_params {
     int           n_rows;
 };
 
+template <int n_tokens>
 static __global__ void olala_mmv(const olala_mmv_params P) {
     const int row = blockIdx.x*OLALA_N_WARPS + threadIdx.x/WARP_SIZE;
-    const int tok = blockIdx.y;
     if (row >= P.n_rows) {
         return;
     }
@@ -33,10 +33,9 @@ static __global__ void olala_mmv(const olala_mmv_params P) {
         }
     }
 
-    const float sum = olala_row_dot(type, w, P.x + tok*P.n_cols, P.n_cols);
-    if (olala_is_first_lane()) {
-        P.dst[tok*P.n_rows + row] = sum;
-    }
+    float sums[n_tokens];
+    olala_row_dot(type, w, P.x, P.n_cols, sums);
+    olala_store_tokens(P.dst + row, P.n_rows, sums);
 }
 
 bool ggml_cuda_olala_mmv_single(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -62,8 +61,10 @@ bool ggml_cuda_olala_mmv_single(ggml_backend_cuda_context & ctx, ggml_tensor * d
         P.row_end[i] = P.n_rows;
     }
 
-    const dim3 grid((P.n_rows + OLALA_N_WARPS - 1)/OLALA_N_WARPS, x->ne[1]);
-    olala_mmv<<<grid, OLALA_N_THREADS, 0, ctx.stream()>>>(P);
+    const int n_blocks = (P.n_rows + OLALA_N_WARPS - 1)/OLALA_N_WARPS;
+    olala_launch_n_tokens(x->ne[1], [&](const auto n_tokens) {
+        olala_mmv<n_tokens><<<n_blocks, OLALA_N_THREADS, 0, ctx.stream()>>>(P);
+    });
     CUDA_CHECK(cudaGetLastError());
     return true;
 }
