@@ -12139,6 +12139,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_olala_moe(GGML_TYPE_Q8_0, 1536, 1, 384, 32, 768, 1536, 6, 2.45f, 6, mix)); // decode as in the model
         test_cases.emplace_back(new test_olala_moe(GGML_TYPE_Q8_0, 1536, 2, 384, 32, 768, 1536, 6, 2.45f, 2, mix)); // 2 tokens
         test_cases.emplace_back(new test_olala_moe(GGML_TYPE_Q8_0, 1536, 8, 384, 32, 768, 1536, 6, 2.45f, 4, mix)); // 8 tokens
+        // the matrix kernels, with a number of experts for which some are not used
+        test_cases.emplace_back(new test_olala_moe(GGML_TYPE_Q8_0, 1536,  17, 384,  32, 768, 1536, 6, 2.45f, 0, mix));
+        test_cases.emplace_back(new test_olala_moe(GGML_TYPE_Q8_0, 1536, 100, 384, 256, 768, 1536, 6, 2.45f, 4, mix));
     }
 
 #if 0

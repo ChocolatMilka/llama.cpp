@@ -1,17 +1,15 @@
 #include "olala-moe.cuh"
+#include "olala-moe-select.cuh"
 #include "olala-row-dot.cuh"
 
-#include <cfloat>
-
-// The MoE block of Olala in 5 launches:
+// The MoE block of Olala for a few tokens, in 5 launches:
 //   1: latent = W_latent_down x, logits = W_router x, shared_up = W_shared_up x
 //   2: selection of the experts and their weights, shared = W_shared_down relu(shared_up)^2
 //   3: up = W_up[expert] latent
 //   4: routed = sum over the experts of weight * W_down[expert] relu(up)^2
 //   5: dst = W_latent_up routed + shared
 
-static constexpr int MAX_PER_THREAD = 4;  // experts per thread in the selection
-static constexpr int MAX_USED       = 16; // experts per token
+static constexpr int MAX_USED = 16; // experts per token
 
 // number of this warp in the grid
 static __device__ __forceinline__ int warp_index(const int first_block = 0) {
@@ -50,77 +48,6 @@ static __global__ void olala_moe_inputs(
     const float sum    = olala_row_dot(type, w, x + tok*n_embd, n_embd);
     if (olala_is_first_lane()) {
         *dst = sum;
-    }
-}
-
-static __device__ __forceinline__ float sigmoid(const float x) {
-    return 1.0f/(1.0f + expf(-x));
-}
-
-struct olala_moe_candidate {
-    float score;
-    int   id;
-
-    // the lowest id first if the scores are equal
-    __device__ __forceinline__ void keep_best(const float other_score, const int other_id) {
-        if (other_score > score || (other_score == score && other_id < id)) {
-            score = other_score;
-            id    = other_id;
-        }
-    }
-};
-
-// ids of the experts with the largest sigmoid(logits) + bias, and their normalized weights
-static __device__ __forceinline__ void olala_moe_select(
-        const float * __restrict__ logits, const float * __restrict__ bias, const int n_expert, const int n_used, const float scale,
-        int * __restrict__ ids, float * __restrict__ weights) {
-    __shared__ float shared_score[OLALA_N_WARPS];
-    __shared__ int   shared_id[OLALA_N_WARPS];
-    const int tid = threadIdx.x;
-
-    float scores[MAX_PER_THREAD];
-#pragma unroll
-    for (int j = 0; j < MAX_PER_THREAD; ++j) {
-        const int id = j*OLALA_N_THREADS + tid;
-        scores[j] = id < n_expert ? sigmoid(logits[id]) + bias[id] : -FLT_MAX;
-    }
-
-    float weight = 0.0f; // of the expert number tid
-    float sum    = 0.0f;
-    for (int i = 0; i < n_used; ++i) {
-        olala_moe_candidate best = { scores[0], tid };
-#pragma unroll
-        for (int j = 1; j < MAX_PER_THREAD; ++j) {
-            best.keep_best(scores[j], j*OLALA_N_THREADS + tid);
-        }
-#pragma unroll
-        for (int offset = WARP_SIZE/2; offset > 0; offset /= 2) {
-            best.keep_best(__shfl_xor(best.score, offset, WARP_SIZE), __shfl_xor(best.id, offset, WARP_SIZE));
-        }
-        if (olala_is_first_lane()) {
-            shared_score[tid/WARP_SIZE] = best.score;
-            shared_id   [tid/WARP_SIZE] = best.id;
-        }
-        __syncthreads();
-        best = { shared_score[0], shared_id[0] };
-#pragma unroll
-        for (int j = 1; j < OLALA_N_WARPS; ++j) {
-            best.keep_best(shared_score[j], shared_id[j]);
-        }
-        __syncthreads();
-
-        if (best.id % OLALA_N_THREADS == tid) {
-            scores[best.id/OLALA_N_THREADS] = -FLT_MAX;
-        }
-        const float w = sigmoid(logits[best.id]);
-        sum += w;
-        if (tid == i) {
-            weight = w;
-            ids[i] = best.id;
-        }
-    }
-    if (tid < n_used) {
-        weights[tid] = weight/fmaxf(sum, 6.103515625e-5f)*scale; // same minimum as build_moe_ffn
     }
 }
 
@@ -200,9 +127,11 @@ static __global__ void olala_moe_output(
 bool ggml_cuda_olala_moe_supported(const int cc, const ggml_tensor * op) {
     const int n_expert_used    = ggml_get_op_params_i32(op, 0);
     const int expert_cache_mib = ggml_get_op_params_i32(op, 2); // >= 0: the experts are read from the disk, only on the CPU
-    if (!GGML_CUDA_CC_IS_RDNA(cc) || expert_cache_mib >= 0 || op->src[0]->ne[1] > OLALA_MAX_TOKENS ||
-        n_expert_used > MAX_USED || op->src[2]->ne[1] > MAX_PER_THREAD*OLALA_N_THREADS) {
+    if (!GGML_CUDA_CC_IS_RDNA(cc) || expert_cache_mib >= 0 || n_expert_used > MAX_USED || op->src[2]->ne[1] > OLALA_MOE_MAX_EXPERTS) {
         return false;
+    }
+    if (op->src[0]->ne[1] > OLALA_MAX_TOKENS) {
+        return ggml_cuda_olala_moe_batch_supported(cc, op);
     }
     for (int i : { 1, 2, 4, 5, 6, 7, 8 }) {
         if (!olala_row_dot_supported(op->src[i])) {
@@ -214,6 +143,11 @@ bool ggml_cuda_olala_moe_supported(const int cc, const ggml_tensor * op) {
 
 void ggml_cuda_op_olala_moe(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * x = dst->src[0];
+    if (x->ne[1] > OLALA_MAX_TOKENS) {
+        ggml_cuda_op_olala_moe_batch(ctx, dst);
+        return;
+    }
+
     const olala_matrix W_latent_down(dst->src[1]);
     const olala_matrix W_router     (dst->src[2]);
     const float *      bias = (const float *) dst->src[3]->data;
