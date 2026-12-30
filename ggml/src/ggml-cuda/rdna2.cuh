@@ -39,6 +39,15 @@ static __device__ __forceinline__ float rdna2_dot2_uniform(const half2_t a, cons
 #endif
 }
 
+// a.b for 4 signed bytes, saves the instruction that sets the sum to 0
+static __device__ __forceinline__ int rdna2_dot4(const int a, const int b) {
+#ifdef RDNA2
+    return __builtin_amdgcn_sdot4(a, b, 0, /*clamp =*/ true); // never reached, but the form with a clamp takes a constant sum
+#else
+    return ggml_cuda_dp4a(a, b, 0);
+#endif
+}
+
 // 1/x with an error of 1 ulp
 static __device__ __forceinline__ float rdna2_rcp(const float x) {
 #ifdef RDNA2
@@ -85,6 +94,31 @@ static __device__ __forceinline__ int rdna2_hide(int x) {
     asm volatile("" : "+v"(x));
 #endif
     return x;
+}
+
+// ptr, which has to be the same in the whole warp, but not before value is known: limits how early the compiler reads from it
+template <typename T>
+static __device__ __forceinline__ T * rdna2_after(T * ptr, const float value) {
+#ifdef RDNA2
+    asm("" : "+s"(ptr) : "v"(value));
+#else
+    GGML_UNUSED(value);
+#endif
+    return ptr;
+}
+
+// The parameters of a kernel that has a single argument, read again once value is known. The compiler reads all of them at the start,
+// and what does not fit in the scalar registers takes vector registers for the whole kernel.
+template <typename T>
+static __device__ __forceinline__ const T & rdna2_reload_args(const T & args, const float value) {
+#ifdef RDNA2
+    typedef const __attribute__((address_space(4))) T * args_ptr;
+    GGML_UNUSED(args);
+    return *(const T *) rdna2_after((args_ptr) __builtin_amdgcn_kernarg_segment_ptr(), value);
+#else
+    GGML_UNUSED(value);
+    return args;
+#endif
 }
 
 // the loads that follow stay after this point, the registers are not enough to do all of them in advance

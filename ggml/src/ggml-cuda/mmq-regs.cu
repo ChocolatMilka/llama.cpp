@@ -11,6 +11,9 @@
 // Several matrices can be multiplied by the same src1, their rows are then numbered one after the other.
 // For GGML_OP_MUL_MAT_ID the columns are sorted by expert and the blocks get the same number of them, whatever the experts.
 
+// The number of warps that run at the same time depends on their vector registers, which are allocated by 16 out of 1024 per SIMD:
+// 12 warps with 80 of them, 10 with 96, 8 with 128. One register more than that costs as much as 16.
+
 static constexpr int MMQ_REGS_BLOCK_SIZE = 128; // rows per block
 
 // Columns per read of the weights. More columns take more registers, so fewer blocks run at the same time. It is still better for
@@ -18,6 +21,14 @@ static constexpr int MMQ_REGS_BLOCK_SIZE = 128; // rows per block
 static constexpr int MMQ_REGS_MIN_COLS    = 4;
 static constexpr int MMQ_REGS_MAX_COLS    = 16;
 static constexpr int MMQ_REGS_MAX_COLS_ID = 64;
+
+// Up to this number of columns, a whole block of weights is read in advance. With more of them the registers are for the sums, and
+// there are enough products between two reads to hide their latency.
+static constexpr int MMQ_REGS_IN_ADVANCE_COLS = 16;
+
+static constexpr int MMQ_REGS_DOT_COLS = 4; // columns whose dot products are interleaved
+
+static_assert(MMQ_REGS_MIN_COLS % MMQ_REGS_DOT_COLS == 0, "bad number of interleaved columns");
 
 // GGML_OP_MUL_MAT_ID: number of blocks that share the columns of all the experts
 static constexpr int MMQ_REGS_N_BLOCKS_ID = 32;
@@ -92,34 +103,72 @@ static __device__ __forceinline__ float mmq_regs_byte(const uint32_t v, const in
     return (v >> (8*i)) & 0xffu;
 }
 
-static __device__ __forceinline__ int mmq_regs_dot(const int * q, mmq_regs_const_ptr y, const int i0, const int i1) {
-    int sum = 0;
+// Products of the same integers with MMQ_REGS_DOT_COLS columns of src1.
+// Each instruction needs the sum of the previous one of its column: the columns alternate, to not wait for it.
+static __device__ __forceinline__ void mmq_regs_dot(
+        const int * q, mmq_regs_const_ptr y, const int i0, const int i1, int (&dot)[MMQ_REGS_DOT_COLS]) {
 #pragma unroll
     for (int i = i0; i < i1; ++i) {
-        sum = ggml_cuda_dp4a(q[i], (int) y[i], sum);
+#pragma unroll
+        for (int j = 0; j < MMQ_REGS_DOT_COLS; ++j) {
+            const int yi = y[j*MMQ_REGS_NY + 1 + i];
+            dot[j] = i == i0 ? rdna2_dot4(q[i], yi) : ggml_cuda_dp4a(q[i], yi, dot[j]);
+        }
     }
-    return sum;
 }
 
+// n integers of a block of weights, read in advance or when they are used
+template <int n, bool in_advance> struct mmq_regs_words {
+    uint32_t v[n];
+
+    __device__ __forceinline__ void init(const void * ptr) {
+#pragma unroll
+        for (int i = 0; i < n; ++i) {
+            v[i] = mmq_regs_load_u32(ptr, i);
+        }
+    }
+
+    __device__ __forceinline__ uint32_t operator[](const int i) const {
+        return v[i];
+    }
+};
+
+template <int n> struct mmq_regs_words<n, false> {
+    const void * ptr;
+
+    __device__ __forceinline__ void init(const void * ptr) {
+        this->ptr = ptr;
+    }
+
+    __device__ __forceinline__ uint32_t operator[](const int i) const {
+        return mmq_regs_load_u32(ptr, i);
+    }
+};
+
 // The weights of a row that are read per iteration, n_values values in n_bytes bytes:
-//   init(x)            reads what all the sub-blocks need
-//   load(is, q)        reads the 32 quantized values of the sub-block is, and keeps its scales
-//   add_dot(sum, q, y) adds the product of this sub-block with a block_q8_1 of src1
-template <ggml_type type> struct mmq_regs_block;
+//   init(x)             reads what all the sub-blocks need, and the quantized values if in_advance
+//   load(is, q)         gives the 32 quantized values of the sub-block is, and keeps its scales
+//   add_dot(sum, q, y)  adds the products of this sub-block with MMQ_REGS_DOT_COLS block_q8_1 of src1
+//
+// Each thread reads its own cache lines. All the threads of a compute unit need more of them than its L0 cache can hold, so a line
+// that is read in several times can come from the L2 cache each time.
+template <ggml_type type, bool in_advance> struct mmq_regs_block;
 
 // common part of Q4_K and Q5_K, see dequantize_row_q4_K
-template <ggml_type type, typename block> struct mmq_regs_block_k {
+template <ggml_type type, typename block, bool in_advance> struct mmq_regs_block_k {
     static constexpr int n_values = QK_K;
     static constexpr int n_bytes  = sizeof(block);
 
-    const block * b;
-    float2        dm;
-    uint32_t      s[3]; // 6 bit scales and mins
-    float2        sm;   // scale and min of the sub-block
+    mmq_regs_words<QK_K/2/sizeof(int), in_advance> qs;
 
-    __device__ __forceinline__ void init_scales(const char * x) {
-        b  = (const block *) x;
+    float2   dm;
+    uint32_t s[3]; // 6 bit scales and mins
+    float2   sm;   // scale and min of the sub-block
+
+    __device__ __forceinline__ void init_common(const block * b) {
+        qs.init(b->qs);
         dm = __half22float2(b->dm);
+#pragma unroll
         for (int i = 0; i < 3; ++i) {
             s[i] = mmq_regs_load_u32(b->scales, i);
         }
@@ -132,107 +181,146 @@ template <ggml_type type, typename block> struct mmq_regs_block_k {
     }
 
     // two sub-blocks share the same bytes
-    __device__ __forceinline__ uint32_t load_low_bits(const int is, const int i) const {
-        return (mmq_regs_load_u32(b->qs, (is/2)*MMQ_REGS_NI + i) >> (4*(is % 2))) & 0x0f0f0f0fu;
+    __device__ __forceinline__ uint32_t low_bits(const int is, const int i) const {
+        return (qs[(is/2)*MMQ_REGS_NI + i] >> (4*(is % 2))) & 0x0f0f0f0fu;
     }
 
-    __device__ __forceinline__ float add_dot(const float sum, const int * q, mmq_regs_const_ptr y) const {
-        const uint32_t bits = y[0];
-        half2 ds_bits;
-        memcpy(&ds_bits, &bits, sizeof(ds_bits));
-        const float2 ds = mmq_get_y_ds<type>(ds_bits);
-        return fmaf(-sm.y, ds.y, fmaf(mmq_regs_dot(q, y + 1, 0, MMQ_REGS_NI), sm.x*ds.x, sum));
+    __device__ __forceinline__ void add_dot(float * sum, const int * q, mmq_regs_const_ptr y) const {
+        int dot[MMQ_REGS_DOT_COLS];
+        mmq_regs_dot(q, y, 0, MMQ_REGS_NI, dot);
+#pragma unroll
+        for (int j = 0; j < MMQ_REGS_DOT_COLS; ++j) {
+            const uint32_t bits = y[j*MMQ_REGS_NY];
+            if constexpr (type == GGML_TYPE_Q5_K) {
+                // MMQ_Q8_1_DS_LAYOUT_BS4: the sum is the one of the integers, both terms have the same scale
+                const float scale = __uint_as_float(bits & 0xFFFF0000u);
+                const float sum_y = (int16_t) bits;
+                sum[j] = fmaf(fmaf(-sm.y, sum_y, sm.x*dot[j]), scale, sum[j]);
+            } else {
+                half2 ds_bits;
+                memcpy(&ds_bits, &bits, sizeof(ds_bits));
+                const float2 ds = mmq_get_y_ds<type>(ds_bits);
+                sum[j] = fmaf(-sm.y, ds.y, fmaf(dot[j], sm.x*ds.x, sum[j]));
+            }
+        }
     }
 };
 
-template <> struct mmq_regs_block<GGML_TYPE_Q4_K> : mmq_regs_block_k<GGML_TYPE_Q4_K, block_q4_K> {
+template <bool in_advance>
+struct mmq_regs_block<GGML_TYPE_Q4_K, in_advance> : mmq_regs_block_k<GGML_TYPE_Q4_K, block_q4_K, in_advance> {
     __device__ __forceinline__ void init(const char * x) {
-        init_scales(x);
+        this->init_common((const block_q4_K *) x);
     }
 
     __device__ __forceinline__ void load(const int is, int * q) {
-        load_scales(is);
+        this->load_scales(is);
 #pragma unroll
         for (int i = 0; i < MMQ_REGS_NI; ++i) {
-            q[i] = load_low_bits(is, i);
+            q[i] = this->low_bits(is, i);
         }
     }
 };
 
-template <> struct mmq_regs_block<GGML_TYPE_Q5_K> : mmq_regs_block_k<GGML_TYPE_Q5_K, block_q5_K> {
-    uint32_t qh[MMQ_REGS_NI]; // fifth bits of the whole block
+template <bool in_advance>
+struct mmq_regs_block<GGML_TYPE_Q5_K, in_advance> : mmq_regs_block_k<GGML_TYPE_Q5_K, block_q5_K, in_advance> {
+    mmq_regs_words<MMQ_REGS_NI, true> qh; // fifth bits of the whole block
 
     __device__ __forceinline__ void init(const char * x) {
-        init_scales(x);
-#pragma unroll
-        for (int i = 0; i < MMQ_REGS_NI; ++i) {
-            qh[i] = mmq_regs_load_u32(b->qh, i);
-        }
+        const block_q5_K * b = (const block_q5_K *) x;
+        this->init_common(b);
+        qh.init(b->qh);
     }
 
     __device__ __forceinline__ void load(const int is, int * q) {
-        load_scales(is);
+        this->load_scales(is);
 #pragma unroll
         for (int i = 0; i < MMQ_REGS_NI; ++i) {
-            q[i] = load_low_bits(is, i) | (((qh[i] >> is) & 0x01010101u) << 4);
+            // the rotation moves the bit number is of each byte to the bit number 4
+            q[i] = this->low_bits(is, i) | (__builtin_rotateleft32(qh[i], (36 - is) % 32) & 0x10101010u);
         }
     }
 };
 
-template <> struct mmq_regs_block<GGML_TYPE_Q6_K> {
+template <bool in_advance> struct mmq_regs_block<GGML_TYPE_Q6_K, in_advance> {
     static constexpr int n_values = QK_K;
     static constexpr int n_bytes  = sizeof(block_q6_K);
 
-    const block_q6_K * b;
-    float              d;
-    float2             s; // each scale is for 16 values
+    mmq_regs_words<QK_K/2/sizeof(int),  in_advance> ql;
+    mmq_regs_words<QK_K/4/sizeof(int),  in_advance> qh;
+    mmq_regs_words<QK_K/16/sizeof(int), in_advance> scales;
+
+    float  d;
+    float2 s; // each scale is for 16 values
 
     __device__ __forceinline__ void init(const char * x) {
-        b = (const block_q6_K *) x;
+        const block_q6_K * b = (const block_q6_K *) x;
+        ql.init(b->ql);
+        qh.init(b->qh);
+        scales.init(b->scales);
         d = __half2float(b->d);
     }
 
     __device__ __forceinline__ void load(const int is, int * q) {
         const int half  = is/4; // 128 values
         const int group = is % 4;
-        s = make_float2(d*b->scales[2*is], d*b->scales[2*is + 1]);
+
+        const uint32_t s_bits = scales[is/2] >> (16*(is % 2));
+        s = make_float2(d*(int8_t) s_bits, d*(int8_t) (s_bits >> 8));
 #pragma unroll
         for (int i = 0; i < MMQ_REGS_NI; ++i) {
-            const uint32_t ql = mmq_regs_load_u32(b->ql, (2*half + group % 2)*MMQ_REGS_NI + i) >> (4*(group/2));
-            const uint32_t qh = mmq_regs_load_u32(b->qh, half*MMQ_REGS_NI + i) >> (2*group);
-            const uint32_t v  = (ql & 0x0f0f0f0fu) | ((qh & 0x03030303u) << 4);
+            const uint32_t low  = ql[(2*half + group % 2)*MMQ_REGS_NI + i] >> (4*(group/2));
+            const uint32_t high = qh[half*MMQ_REGS_NI + i] >> (2*group);
+            const uint32_t v    = (low & 0x0f0f0f0fu) | ((high & 0x03030303u) << 4);
             q[i] = ((v | 0x80808080u) - 0x20202020u) ^ 0x80808080u; // v - 32 for each byte
         }
     }
 
-    __device__ __forceinline__ float add_dot(const float sum, const int * q, mmq_regs_const_ptr y) const {
-        const float dot0 = mmq_regs_dot(q, y + 1, 0, MMQ_REGS_NI/2);
-        const float dot1 = mmq_regs_dot(q, y + 1, MMQ_REGS_NI/2, MMQ_REGS_NI);
-        return fmaf(fmaf(s.y, dot1, s.x*dot0), __uint_as_float(y[0]), sum);
+    __device__ __forceinline__ void add_dot(float * sum, const int * q, mmq_regs_const_ptr y) const {
+        int dot0[MMQ_REGS_DOT_COLS];
+        int dot1[MMQ_REGS_DOT_COLS];
+        mmq_regs_dot(q, y, 0, MMQ_REGS_NI/2, dot0);
+        mmq_regs_dot(q, y, MMQ_REGS_NI/2, MMQ_REGS_NI, dot1);
+#pragma unroll
+        for (int j = 0; j < MMQ_REGS_DOT_COLS; ++j) {
+            sum[j] = fmaf(fmaf(s.y, dot1[j], s.x*dot0[j]), __uint_as_float(y[j*MMQ_REGS_NY]), sum[j]);
+        }
     }
 };
 
-template <> struct mmq_regs_block<GGML_TYPE_Q8_0> {
-    static constexpr int n_values = QK8_1_MMQ;
-    static constexpr int n_bytes  = QK8_1_MMQ/QK8_0*sizeof(block_q8_0);
+template <bool in_advance> struct mmq_regs_block<GGML_TYPE_Q8_0, in_advance> {
+    static constexpr int n_sub_blocks = 4; // about a cache line
+    static constexpr int n_values     = n_sub_blocks*QK8_0;
+    static constexpr int n_bytes      = n_sub_blocks*sizeof(block_q8_0);
 
     const block_q8_0 * b;
-    float              d;
+    mmq_regs_words<MMQ_REGS_NI, true> qs[n_sub_blocks]; // only if in_advance
+    float d;
 
     __device__ __forceinline__ void init(const char * x) {
         b = (const block_q8_0 *) x;
+        if constexpr (in_advance) {
+#pragma unroll
+            for (int is = 0; is < n_sub_blocks; ++is) {
+                qs[is].init(b[is].qs);
+            }
+        }
     }
 
     __device__ __forceinline__ void load(const int is, int * q) {
         d = __half2float(b[is].d);
 #pragma unroll
         for (int i = 0; i < MMQ_REGS_NI; ++i) {
-            q[i] = mmq_regs_load_u32(b[is].qs, i);
+            q[i] = in_advance ? qs[is][i] : mmq_regs_load_u32(b[is].qs, i);
         }
     }
 
-    __device__ __forceinline__ float add_dot(const float sum, const int * q, mmq_regs_const_ptr y) const {
-        return fmaf(mmq_regs_dot(q, y + 1, 0, MMQ_REGS_NI), d*__uint_as_float(y[0]), sum);
+    __device__ __forceinline__ void add_dot(float * sum, const int * q, mmq_regs_const_ptr y) const {
+        int dot[MMQ_REGS_DOT_COLS];
+        mmq_regs_dot(q, y, 0, MMQ_REGS_NI, dot);
+#pragma unroll
+        for (int j = 0; j < MMQ_REGS_DOT_COLS; ++j) {
+            sum[j] = fmaf(dot[j], d*__uint_as_float(y[j*MMQ_REGS_NY]), sum[j]);
+        }
     }
 };
 
@@ -316,7 +404,7 @@ struct mmq_regs_group {
     mmq_regs_const_ptr y;
     int                col;
     int                n_cols;
-    int                n_blocks;
+    int                n_values; // per row
     int64_t            stride_y; // between the sub-blocks of a column
 };
 
@@ -341,26 +429,31 @@ static __device__ __forceinline__ bool mmq_regs_find_part(const mmq_regs_args & 
 
 template <ggml_type type, bool quantize_dst, int max_cols>
 static __device__ __forceinline__ void mmq_regs_mul_group(const mmq_regs_args & args, const mmq_regs_group & g, const int row) {
-    using block_t = mmq_regs_block<type>;
+    constexpr bool in_advance = max_cols <= MMQ_REGS_IN_ADVANCE_COLS;
+    using block_t = mmq_regs_block<type, in_advance>;
+
+    // By two: Q4_K and Q5_K read the same bytes for both. All of them if they are in registers, which need a constant index.
     constexpr int n_sub_blocks = block_t::n_values/QK8_1;
+    constexpr int n_unroll     = in_advance ? n_sub_blocks : 2;
 
     float sum[max_cols] = { 0.0f };
 
-    for (int ib = 0; ib < g.n_blocks; ++ib) {
+    for (int ib = 0; ib < g.n_values/block_t::n_values; ++ib) {
         block_t block;
         block.init(g.x + ib*block_t::n_bytes);
 
-        // unrolled by two, Q4_K and Q5_K read the same bytes for both
-        for (int is0 = 0; is0 < n_sub_blocks; is0 += 2) {
+        for (int is0 = 0; is0 < n_sub_blocks; is0 += n_unroll) {
 #pragma unroll
-            for (int is = is0; is < is0 + 2; ++is) {
+            for (int is = is0; is < is0 + n_unroll; ++is) {
                 int q[MMQ_REGS_NI];
                 block.load(is, q);
 
                 mmq_regs_const_ptr y = g.y + (ib*n_sub_blocks + is)*g.stride_y;
 #pragma unroll
-                for (int j = 0; j < max_cols; ++j) {
-                    sum[j] = block.add_dot(sum[j], q, y + j*MMQ_REGS_NY);
+                for (int j = 0; j < max_cols; j += MMQ_REGS_DOT_COLS) {
+                    // src1 is read after the products of the previous columns: more of it would not fit in the scalar registers
+                    const int j_prev = (j + max_cols - MMQ_REGS_DOT_COLS) % max_cols;
+                    block.add_dot(sum + j, q, rdna2_after(y + j*MMQ_REGS_NY, sum[j_prev]));
                 }
             }
         }
@@ -369,7 +462,7 @@ static __device__ __forceinline__ void mmq_regs_mul_group(const mmq_regs_args & 
     // only read now, to not keep it in registers during the products
     int          dst_row = rdna2_hide(row);
     mmq_regs_dst dst;
-    if (!mmq_regs_find_part(args, dst_row, [&](const mmq_regs_part & part) { dst = part.dst; })) {
+    if (!mmq_regs_find_part(rdna2_reload_args(args, sum[0]), dst_row, [&](const mmq_regs_part & part) { dst = part.dst; })) {
         return;
     }
     if constexpr (quantize_dst) {
@@ -426,14 +519,14 @@ static __global__ void mul_mat_q_regs(const mmq_regs_args args) {
     mmq_regs_find_part(args, part_row, [&](const mmq_regs_part & part) { x = part.x + part_row*part.stride_row; });
 
     mmq_regs_group g;
-    g.n_blocks = args.n_values/mmq_regs_block<type>::n_values;
+    g.n_values = args.n_values;
     g.stride_y = (int64_t) args.n_cols*MMQ_REGS_NY;
 
     int       col      = blockIdx.x*args.cols_per_block;
     const int col_stop = min(col + args.cols_per_block, args.n_cols);
     int       expert   = has_experts ? mmq_regs_find_expert(args.expert_bounds, args.n_experts, col) : 0;
 
-    while (col < col_stop) {
+    do {
         g.col    = col;
         g.n_cols = min(col_stop - col, max_cols);
         if constexpr (has_experts) {
@@ -447,7 +540,7 @@ static __global__ void mul_mat_q_regs(const mmq_regs_args args) {
 
         mmq_regs_mul_group_switch<type, quantize_dst, max_cols>(args, g, row);
         col += g.n_cols;
-    }
+    } while (has_experts && col < col_stop); // without experts there is a single group: its addresses do not have to be kept
 }
 
 static int mmq_regs_div_up(const int a, const int b) {
@@ -458,6 +551,8 @@ template <ggml_type type>
 static void launch_mul_mat_q_regs(mmq_regs_args args, cudaStream_t stream) {
     const bool has_experts = args.expert_bounds != nullptr;
     GGML_ASSERT(!has_experts || args.n_parts == 1);
+    // the scale and the sum of a column that mmq_regs_block_k expects
+    GGML_ASSERT((type == GGML_TYPE_Q5_K) == (mmq_get_q8_1_ds_layout(type) == MMQ_Q8_1_DS_LAYOUT_BS4));
 
     int n_rows = 0;
     for (int i = 0; i < args.n_parts; ++i) {
