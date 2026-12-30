@@ -1,4 +1,5 @@
 #include "quantize.cuh"
+#include "vecdotq.cuh"
 #include <cstdint>
 
 #if defined(BLACKWELL_MMA_AVAILABLE)
@@ -532,10 +533,7 @@ static __global__ void quantize_mmq_q8_1(
     float d_inv = 127.0f / amax;
     [[maybe_unused]] uint32_t bs = 0;
     if constexpr (ds_layout == MMQ_Q8_1_DS_LAYOUT_BS4) {
-        // round the scale up to bf16 first, so that |q| <= 127
-        const float d0 = amax / 127.0f;
-        bs = (*(const uint32_t *) &d0 + 0xFFFFu) & 0xFFFF0000u;
-        d_inv = amax > 0.0f ? 1.0f / *(const float *) &bs : 0.0f;
+        d_inv = q8_1_mmq_set_bs_scale(amax, bs);
     }
     char4 q;
     q.x = roundf(xi.x*d_inv);
@@ -550,7 +548,7 @@ static __global__ void quantize_mmq_q8_1(
         for (int offset = vals_per_sum/8; offset > 0; offset >>= 1) {
             sumq += __shfl_xor_sync(0xFFFFFFFF, sumq, offset, WARP_SIZE);
         }
-        bs |= (uint32_t) (uint16_t) (int16_t) sumq;
+        q8_1_mmq_set_bs_sum(sumq, bs);
     }
 
     // write the block once (normal) or to each of the token's compact rows (scatter)

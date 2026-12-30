@@ -79,8 +79,10 @@ static thread_local ggml_backend_dev_t olala_layer_dev = nullptr;
 // the Metal Olala kernels (fused MoE, TPA prep) are decode kernels: ubatches above this many tokens use the graph path
 // (OLALA_NO_FUSED_MOE forces the graph path for the MoE)
 static constexpr int64_t OLALA_METAL_MAX_TOKENS = 32;
-// same for the CUDA kernels that do one row per warp (fused MoE and build_olala_mmv_cuda)
-static constexpr int64_t OLALA_CUDA_MAX_TOKENS = 8;
+// the CUDA Olala kernels exist in two versions: up to 8 tokens and from 17 tokens
+static bool olala_cuda_has_kernels(int64_t n_tokens) {
+    return n_tokens <= 8 || n_tokens > 16;
+}
 
 // factored TPA cache: batches above this many tokens per sequence expand the cache for the attention
 static constexpr int64_t OLALA_TPA_FACTORED_MAX_T = 8;
@@ -908,10 +910,10 @@ static void olala_geodesic_kernel(ggml_tensor * dst, int ith, int nth, void * us
     }
 }
 
-// Products of x with several weights, concatenated. For a few tokens this is a single launch on AMD GPUs.
+// Products of x with several weights, concatenated. This is a single launch on AMD GPUs.
 // Returns nullptr if the plain products have to be used.
 static ggml_tensor * build_olala_mmv_cuda(ggml_context * ctx, ggml_tensor * x, std::vector<ggml_tensor *> weights) {
-    if (!olala_layer_cuda || x->ne[1] > OLALA_CUDA_MAX_TOKENS) {
+    if (!olala_layer_cuda || !olala_cuda_has_kernels(x->ne[1])) {
         return nullptr;
     }
     ggml_tensor * out = ggml_olala_mmv(ctx, x, weights.data(), (int) weights.size());
@@ -3907,7 +3909,7 @@ llama_model_olala::graph::graph(const llama_model & model, const llm_graph_param
         const bool lazy_experts = model.can_prefetch.count(model.layers[il].ffn_up_exps) > 0 &&
                                   model.can_prefetch.count(model.layers[il].ffn_down_exps) > 0;
         const bool gpu_moe = !lazy_experts &&
-            ((olala_layer_metal && cur->ne[1] <= OLALA_METAL_MAX_TOKENS) || (olala_layer_cuda && cur->ne[1] <= OLALA_CUDA_MAX_TOKENS));
+            ((olala_layer_metal && cur->ne[1] <= OLALA_METAL_MAX_TOKENS) || (olala_layer_cuda && olala_cuda_has_kernels(cur->ne[1])));
         // (lazy experts on a GPU layer: the CPU fused op too - the only path that pages the experts in and out)
         const bool use_moe_op = (olala_layer_cpu || gpu_moe || lazy_experts) && !force_no_fused_moe && !olala_dump_dir() &&
             (cur->ne[1] <= olala_fused_moe_max_tokens() || lazy_experts || gpu_moe) &&

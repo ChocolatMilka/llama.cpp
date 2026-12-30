@@ -7,5 +7,5 @@
 // a few tokens: all the products in a single launch
 bool ggml_cuda_olala_mmv_single(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
-// more tokens: x is quantized once for all the products
+// more tokens: x is quantized once, then all the products are in a single launch
 bool ggml_cuda_olala_mmv_batch(ggml_backend_cuda_context & ctx, ggml_tensor * dst);

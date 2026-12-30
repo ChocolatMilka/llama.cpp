@@ -1,10 +1,14 @@
 #include "mamba3-mimo-olala.cuh"
 
+#include <algorithm>
+
 // Variant of mamba3-mimo-regs.cu for longer batches, for the AMD GPUs that have v_dot2_f32_f16 but no matrix instructions (RDNA2).
 //
 // The state only moves once per step of NT tokens. With X the state before the step, the state of its token t is:
 //   S_t = decay_t X + sum_s weight_t[s] v_s k_s^T, for the tokens s <= t of the step
 // The outputs q_t S_t need the products q_t X and q_t k_s^T, not S_t. The next step starts by adding all the terms to X.
+//
+// A block does all the rows of the state of a head, or half of them: some heads are split to give the same work to all the cores.
 //
 // The operands are stored as f16 and the products are summed as f32. The state is f32, its range is much larger.
 
@@ -22,6 +26,7 @@ struct m3_batch_params {
     m3_params        m;
     m3_batch_token * tokens; // (n_tok)
     m3_coefs       * coefs;  // (T, H, n_seqs)
+    int              n_whole; // the first heads are done by one block each, the next ones by two
 };
 
 typedef const __attribute__((address_space(4))) m3_coefs * m3_coefs_ptr; // for scalar loads
@@ -66,6 +71,7 @@ struct m3_batch_shared {
 
 struct m3_batch_thread {
     int h, seq, tid, lane, warp;
+    int ip0; // first row of the block, among the NP rows of the warp
     // a warp owns one of the 2R groups of B/C, a thread one element of x and z
     float bc_bias[ND];
     float x_scale, z_scale, out_weight;
@@ -122,10 +128,11 @@ static __global__ void __launch_bounds__(M3_NTHREADS) mamba3_mimo_batch_prepare_
     }
 }
 
-static __device__ __forceinline__ m3_batch_thread m3_batch_init_thread(const m3_params & P) {
+static __device__ __forceinline__ m3_batch_thread m3_batch_init_thread(const m3_params & P, const int head, const int ip0) {
     m3_batch_thread th;
-    th.h   = blockIdx.x;
-    th.seq = blockIdx.y;
+    th.h   = head % P.H;
+    th.seq = head / P.H;
+    th.ip0 = ip0;
     th.init_index();
 #pragma unroll
     for (int id = 0; id < ND; ++id) {
@@ -160,12 +167,13 @@ static __device__ __forceinline__ int m3_batch_row_lane(const int t, const int j
 }
 
 // the input state has the terms of all the previous tokens, but the next token still needs v and k of the last one
+template <int n_rows>
 static __device__ __forceinline__ void m3_batch_load_state(
-        const m3_params & P, const m3_batch_thread & th, m3_batch_shared & S, const float weight, float (&X)[NP][ND], float & angle) {
+        const m3_params & P, const m3_batch_thread & th, m3_batch_shared & S, const float weight, float (&X)[n_rows][ND], float & angle) {
     const float * s_in = P.s_in + th.seq*P.s_in_s;
 #pragma unroll
-    for (int ip = 0; ip < NP; ++ip) {
-        const float * row = s_in + ((int64_t) th.h*D_V + th.warp + ip*NW)*D_QK + th.lane;
+    for (int ip = 0; ip < n_rows; ++ip) {
+        const float * row = s_in + ((int64_t) th.h*D_V + th.warp + (th.ip0 + ip)*NW)*D_QK + th.lane;
 #pragma unroll
         for (int id = 0; id < ND; ++id) {
             X[ip][id] = row[id*WARP_SIZE];
@@ -188,17 +196,21 @@ static __device__ __forceinline__ void m3_batch_load_state(
     }
 }
 
+template <int n_rows>
 static __device__ __forceinline__ void m3_batch_store_state(
-        const m3_params & P, const m3_batch_thread & th, const m3_batch_shared & S, const float (&X)[NP][ND], const float scale,
+        const m3_params & P, const m3_batch_thread & th, const m3_batch_shared & S, const float (&X)[n_rows][ND], const float scale,
         const float angle, const int last) {
     float * s_out = P.s_out + th.seq*P.n_embd_s;
 #pragma unroll
-    for (int ip = 0; ip < NP; ++ip) {
-        float * row = s_out + ((int64_t) th.h*D_V + th.warp + ip*NW)*D_QK + th.lane;
+    for (int ip = 0; ip < n_rows; ++ip) {
+        float * row = s_out + ((int64_t) th.h*D_V + th.warp + (th.ip0 + ip)*NW)*D_QK + th.lane;
 #pragma unroll
         for (int id = 0; id < ND; ++id) {
             row[id*WARP_SIZE] = scale*X[ip][id];
         }
+    }
+    if (th.ip0 > 0) {
+        return; // the first block of the head writes the rest
     }
     if (th.warp < R) {
         float * k = s_out + P.off_K + ((int64_t) th.h*R + th.warp)*D_QK + th.lane;
@@ -234,10 +246,11 @@ static __device__ __forceinline__ void m3_batch_angles(
 }
 
 // adds the terms of the last step to the state
+template <int n_rows>
 static __device__ __forceinline__ void m3_batch_update(
-        const m3_batch_thread & th, const m3_batch_shared & S, const float decay, float (&X)[NP][ND]) {
+        const m3_batch_thread & th, const m3_batch_shared & S, const float decay, float (&X)[n_rows][ND]) {
 #pragma unroll
-    for (int ip = 0; ip < NP; ++ip) {
+    for (int ip = 0; ip < n_rows; ++ip) {
 #pragma unroll
         for (int id = 0; id < ND; ++id) {
             X[ip][id] *= decay;
@@ -257,8 +270,8 @@ static __device__ __forceinline__ void m3_batch_update(
                 k[id] = S.k_next[s][j][id][th.lane];
             }
 #pragma unroll
-            for (int ip = 0; ip < NP; ++ip) {
-                const half2_t v = rdna2_from_lane(v_rows, m3_batch_row_lane(s, j, ip));
+            for (int ip = 0; ip < n_rows; ++ip) {
+                const half2_t v = rdna2_from_lane(v_rows, m3_batch_row_lane(s, j, th.ip0 + ip));
 #pragma unroll
                 for (int id = 0; id < ND; ++id) {
                     X[ip][id] = rdna2_dot2(v, k[id], X[ip][id]);
@@ -334,10 +347,11 @@ static __device__ __forceinline__ void m3_batch_v(
     m3_batch_set_row(th, S.out_w[t], out_w);
 }
 
-// q_t X with the output weights, for the row lane % NP of the token lane / NP
-static __device__ __forceinline__ float m3_batch_qx(const m3_batch_thread & th, const m3_batch_shared & S, const float (&X)[NP][ND]) {
+// q_t X with the output weights, for the row lane % n_rows of the token lane / n_rows (lane < NT*n_rows)
+template <int n_rows>
+static __device__ __forceinline__ float m3_batch_qx(const m3_batch_thread & th, const m3_batch_shared & S, const float (&X)[n_rows][ND]) {
     half2_t w_rows = {};
-    float sums[NT*NP];
+    float sums[NT*n_rows];
 #pragma unroll
     for (int t = 0; t < NT; ++t) {
         if (t % 2 == 0) {
@@ -352,9 +366,9 @@ static __device__ __forceinline__ float m3_batch_qx(const m3_batch_thread & th, 
             }
         }
 #pragma unroll
-        for (int ip = 0; ip < NP; ++ip) {
-            const half2_t w0 = rdna2_from_lane(w_rows, m3_batch_row_lane(t, 0, ip));
-            const half2_t w1 = rdna2_from_lane(w_rows, m3_batch_row_lane(t, 1, ip));
+        for (int ip = 0; ip < n_rows; ++ip) {
+            const half2_t w0 = rdna2_from_lane(w_rows, m3_batch_row_lane(t, 0, th.ip0 + ip));
+            const half2_t w1 = rdna2_from_lane(w_rows, m3_batch_row_lane(t, 1, th.ip0 + ip));
             float sum = 0.0f;
 #pragma unroll
             for (int id = 0; id < ND; ++id) {
@@ -365,10 +379,14 @@ static __device__ __forceinline__ float m3_batch_qx(const m3_batch_thread & th, 
             // makes the products of the next row wait for this sum, all of them would take too many registers
             asm volatile("" : "+v"(sum), "+v"(q[0][0]), "+v"(q[0][1]), "+v"(q[0][2]), "+v"(q[0][3]));
 #endif
-            sums[t*NP + ip] = sum;
+            sums[t*n_rows + ip] = sum;
         }
     }
-    return m3_reduce<NT*NP/2>(sums, th.lane);
+    float res = m3_reduce<NT*n_rows/2>(sums, th.lane);
+    if constexpr (NT*n_rows < WARP_SIZE) {
+        res += rdna2_shfl_xor<NT*n_rows>(res);
+    }
+    return res;
 }
 
 // Token t and token s <= t of the product i of a half of the warps. There are 10 of these pairs: the first half does t = 3 and
@@ -448,12 +466,12 @@ static __device__ __forceinline__ float m3_batch_output(const m3_batch_thread & 
     return out;
 }
 
-// without the limit the compiler takes more registers, and fewer blocks run at the same time
-static __global__ void __launch_bounds__(M3_NTHREADS) __attribute__((amdgpu_num_vgpr(128))) mamba3_mimo_batch_cuda(const m3_batch_params B) {
-    __shared__ m3_batch_shared S;
+// a block with n_rows rows of the state per warp
+template <int n_rows>
+static __device__ __forceinline__ void m3_batch_run(const m3_batch_params & B, m3_batch_shared & S, const int head, const int ip0) {
     const m3_params & P = B.m;
 
-    m3_batch_thread th = m3_batch_init_thread(P);
+    m3_batch_thread th = m3_batch_init_thread(P, head, ip0);
     const float d_skip = P.misc[P.H + th.h];
 
     m3_batch_step step;
@@ -464,7 +482,7 @@ static __global__ void __launch_bounds__(M3_NTHREADS) __attribute__((amdgpu_num_
 
     // The state is scale*X. The weights of an update are divided by the largest one, which becomes the scale: they fit in f16.
     float scale = terms.max_weight();
-    float X[NP][ND], angle;
+    float X[n_rows][ND], angle;
     m3_batch_load_state(P, th, S, terms.weight[NT - 1]/scale, X, angle);
 
     for (int t0 = 0; t0 < P.T; t0 += NT) {
@@ -496,12 +514,16 @@ static __global__ void __launch_bounds__(M3_NTHREADS) __attribute__((amdgpu_num_
 
         th.init_index();
         m3_batch_qk(th, S);
-        S.qx[th.lane/NP][th.warp + (th.lane % NP)*NW] = m3_batch_qx(th, S, X);
+        const float qx = m3_batch_qx(th, S, X);
+        if (th.lane < NT*n_rows) {
+            S.qx[th.lane/n_rows][th.warp + (th.ip0 + th.lane % n_rows)*NW] = qx;
+        }
         __syncthreads();
 
         th.init_index();
-        const int t = th.tid / D_V;
-        if (t < step.nt) {
+        const int t  = th.tid / D_V;
+        const int ip = th.tid % D_V / NW;
+        if (t < step.nt && ip >= th.ip0 && ip < th.ip0 + n_rows) {
             P.y[((step.tok + t)*P.H + th.h)*D_V + th.tid % D_V] = m3_batch_output(th, S, d_skip);
         }
         step.coefs += NT;
@@ -513,20 +535,43 @@ static __global__ void __launch_bounds__(M3_NTHREADS) __attribute__((amdgpu_num_
     m3_batch_store_state(P, th, S, X, scale, angle, step.nt - 1);
 }
 
+// without the limit the compiler takes more registers, and fewer blocks run at the same time
+static __global__ void __launch_bounds__(M3_NTHREADS) __attribute__((amdgpu_num_vgpr(128))) mamba3_mimo_batch_cuda(const m3_batch_params B) {
+    __shared__ m3_batch_shared S;
+    const int block = blockIdx.x;
+    if (block < B.n_whole) {
+        m3_batch_run<NP>(B, S, block, 0);
+    } else {
+        const int half = block - B.n_whole;
+        m3_batch_run<NP/2>(B, S, B.n_whole + half/2, (half % 2)*(NP/2));
+    }
+}
+
+// Splits just enough heads to have a multiple of the number of cores: the last ones would leave most of the GPU waiting.
+static int m3_batch_n_whole(const int n_heads, const int n_cores) {
+    const int n_blocks = (n_heads + n_cores - 1)/n_cores*n_cores;
+    return std::max(0, 2*n_heads - n_blocks);
+}
+
 bool ggml_cuda_mamba3_mimo_batch(ggml_backend_cuda_context & ctx, const m3_params & P) {
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     if (!GGML_CUDA_CC_IS_RDNA2(cc) || !m3_is_olala(P) || P.T < M3_BATCH_MIN_TOKENS) {
         return false;
     }
-    const int64_t n_tok  = (int64_t) P.T*P.n_seqs;
-    cudaStream_t  stream = ctx.stream();
+    // the two blocks of a split head read the same k, v and angles, see ggml_cuda_try_mamba3_cache_fusion
+    GGML_ASSERT(P.s_in != P.s_out && "only the kernels for one token can update the state in place");
+
+    const int64_t n_tok   = (int64_t) P.T*P.n_seqs;
+    const int     n_heads = P.H*P.n_seqs;
+    const int     n_whole = m3_batch_n_whole(n_heads, ggml_cuda_info().devices[ctx.device].nsm);
+    cudaStream_t  stream  = ctx.stream();
 
     ggml_cuda_pool_alloc<m3_batch_token> tokens(ctx.pool(), n_tok);
     ggml_cuda_pool_alloc<m3_coefs>       coefs (ctx.pool(), n_tok*P.H);
-    const m3_batch_params B = { P, tokens.get(), coefs.get() };
+    const m3_batch_params B = { P, tokens.get(), coefs.get(), n_whole };
 
     mamba3_mimo_batch_prepare_cuda<<<n_tok, M3_NTHREADS, 0, stream>>>(B);
-    mamba3_mimo_batch_cuda<<<dim3(P.H, P.n_seqs), M3_NTHREADS, 0, stream>>>(B);
+    mamba3_mimo_batch_cuda<<<n_whole + 2*(n_heads - n_whole), M3_NTHREADS, 0, stream>>>(B);
     return true;
 }
 

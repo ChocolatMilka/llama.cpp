@@ -435,18 +435,37 @@ void ggml_cuda_op_mamba3_mimo(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 // ---------------------------------------------------------------------------
 // geodesic residual: one block per row
 
-static __global__ void geodesic_cuda(
-        const float * __restrict__ x, const float * __restrict__ g, float * __restrict__ dst,
-        const float * __restrict__ scale, const float * __restrict__ bias, const float inv_depth,
-        const int n, const int64_t ne1, const int64_t ne2,
-        const int64_t sx1, const int64_t sx2, const int64_t sx3,
-        const int64_t sg1, const int64_t sg2, const int64_t sg3,
-        const int64_t sd1, const int64_t sd2, const int64_t sd3) {
+struct geodesic_params {
+    const float * x;     int64_t sx[3]; // strides of the dimensions 1 to 3 (floats)
+    const float * g;     int64_t sg[3];
+    float       * dst;   int64_t sd[3];
+    const float * scale;
+    const float * bias;
+    float inv_depth;
+    int     n;
+    int64_t ne1, ne2;
+};
+
+static __device__ __forceinline__ int64_t geodesic_row_offset(const geodesic_params & P, const int64_t (&stride)[3]) {
     const int64_t ir = blockIdx.x;
-    const int64_t i1 = ir % ne1, i2 = (ir/ne1) % ne2, i3 = ir/(ne1*ne2);
-    const float * xr = x   + i1*sx1 + i2*sx2 + i3*sx3;
-    const float * gr = g   + i1*sg1 + i2*sg2 + i3*sg3;
-    float       * yr = dst + i1*sd1 + i2*sd2 + i3*sd3;
+    return ir % P.ne1*stride[0] + (ir/P.ne1) % P.ne2*stride[1] + ir/(P.ne1*P.ne2)*stride[2];
+}
+
+// dst = c*x + s*(g - coef*x), from the norms of x and of g - coef*x: returns c and s
+static __device__ __forceinline__ float2 geodesic_rotation(const geodesic_params & P, const float x_norm_sq, const float tan_norm_sq) {
+    const float pi4      = 0.785398163f;
+    const float tan_norm = fmaxf(sqrtf(tan_norm_sq), 1e-8f);
+    const float xn       = sqrtf(x_norm_sq);
+    float theta = fminf(tan_norm/fmaxf(xn, 1e-6f), pi4);
+    theta = fminf((theta*P.scale[0] + P.bias[0])*P.inv_depth, pi4);
+    return make_float2(cosf(theta), sinf(theta)*xn/tan_norm);
+}
+
+static __global__ void geodesic_cuda(const geodesic_params P) {
+    const float * __restrict__ xr = P.x   + geodesic_row_offset(P, P.sx);
+    const float * __restrict__ gr = P.g   + geodesic_row_offset(P, P.sg);
+    float       * __restrict__ yr = P.dst + geodesic_row_offset(P, P.sd);
+    const int n = P.n;
 
     __shared__ float red[32];
     __shared__ float bc[2];
@@ -480,13 +499,9 @@ static __global__ void geodesic_cuda(
     pp = block_sum(pp);
 
     if (tid == 0) {
-        const float pi4      = 0.785398163f;
-        const float tan_norm = fmaxf(sqrtf(pp), 1e-8f);
-        const float xn       = sqrtf(x_norm_sq);
-        float theta = fminf(tan_norm/fmaxf(xn, 1e-6f), pi4);
-        theta = fminf((theta*scale[0] + bias[0])*inv_depth, pi4);
-        bc[0] = cosf(theta);
-        bc[1] = sinf(theta)*xn/tan_norm;
+        const float2 rot = geodesic_rotation(P, x_norm_sq, pp);
+        bc[0] = rot.x;
+        bc[1] = rot.y;
     }
     __syncthreads();
     const float c = bc[0], s = bc[1];
@@ -495,18 +510,84 @@ static __global__ void geodesic_cuda(
     }
 }
 
+// Variant for the row length of Olala: the values are read once and stay in registers.
+static constexpr int GEODESIC_REGS_N        = 1536;
+static constexpr int GEODESIC_REGS_NTHREADS = 128;
+
+// sums of a and b over the block
+static __device__ __forceinline__ float2 geodesic_regs_sum(const float a, const float b) {
+    constexpr int n_warps = GEODESIC_REGS_NTHREADS/WARP_SIZE;
+    __shared__ float2 warp_sums[n_warps];
+
+    const float2 warp_sum = make_float2(warp_reduce_sum(a), warp_reduce_sum(b));
+    __syncthreads(); // the other warps can still be reading the last sums
+    if (threadIdx.x % WARP_SIZE == 0) {
+        warp_sums[threadIdx.x / WARP_SIZE] = warp_sum;
+    }
+    __syncthreads();
+
+    float2 sum = make_float2(0.0f, 0.0f);
+#pragma unroll
+    for (int i = 0; i < n_warps; ++i) {
+        sum.x += warp_sums[i].x;
+        sum.y += warp_sums[i].y;
+    }
+    return sum;
+}
+
+static __global__ void __launch_bounds__(GEODESIC_REGS_NTHREADS) geodesic_regs_cuda(const geodesic_params P) {
+    constexpr int n_values = GEODESIC_REGS_N/GEODESIC_REGS_NTHREADS;
+
+    const float * xr = P.x   + geodesic_row_offset(P, P.sx) + threadIdx.x;
+    const float * gr = P.g   + geodesic_row_offset(P, P.sg) + threadIdx.x;
+    float       * yr = P.dst + geodesic_row_offset(P, P.sd) + threadIdx.x;
+
+    float x[n_values], g[n_values], xx = 0.0f, xg = 0.0f;
+#pragma unroll
+    for (int i = 0; i < n_values; ++i) {
+        x[i] = xr[i*GEODESIC_REGS_NTHREADS];
+        g[i] = gr[i*GEODESIC_REGS_NTHREADS];
+        xx += x[i]*x[i];
+        xg += x[i]*g[i];
+    }
+    const float2 sums      = geodesic_regs_sum(xx, xg);
+    const float  x_norm_sq = fmaxf(sums.x, 1e-12f);
+    const float  coef      = sums.y/x_norm_sq;
+
+    // the part of g that is orthogonal to x
+    float pp = 0.0f;
+#pragma unroll
+    for (int i = 0; i < n_values; ++i) {
+        g[i] -= coef*x[i];
+        pp += g[i]*g[i];
+    }
+    const float2 rot = geodesic_rotation(P, x_norm_sq, geodesic_regs_sum(pp, 0.0f).x);
+#pragma unroll
+    for (int i = 0; i < n_values; ++i) {
+        yr[i*GEODESIC_REGS_NTHREADS] = x[i]*rot.x + g[i]*rot.y;
+    }
+}
+
 void ggml_cuda_op_geodesic(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * x = dst->src[0];
     const ggml_tensor * g = dst->src[1];
     GGML_ASSERT(x->nb[0] == sizeof(float) && g->nb[0] == sizeof(float));
-    const int64_t nr = ggml_nrows(x);
-    const int n = (int) x->ne[0];
-    const int nthreads = n >= 1024 ? 512 : (n >= 256 ? 256 : 128);
-    geodesic_cuda<<<nr, nthreads, 0, ctx.stream()>>>(
-        (const float *) x->data, (const float *) g->data, (float *) dst->data,
+
+    const auto stride = [](const ggml_tensor * t, const int dim) { return (int64_t) (t->nb[dim]/sizeof(float)); };
+    const geodesic_params P = {
+        (const float *) x->data,   { stride(x,   1), stride(x,   2), stride(x,   3) },
+        (const float *) g->data,   { stride(g,   1), stride(g,   2), stride(g,   3) },
+        (float *)       dst->data, { stride(dst, 1), stride(dst, 2), stride(dst, 3) },
         (const float *) dst->src[2]->data, (const float *) dst->src[3]->data, ggml_get_op_params_f32(dst, 0),
-        n, x->ne[1], x->ne[2],
-        x->nb[1]/4, x->nb[2]/4, x->nb[3]/4,
-        g->nb[1]/4, g->nb[2]/4, g->nb[3]/4,
-        dst->nb[1]/4, dst->nb[2]/4, dst->nb[3]/4);
+        (int) x->ne[0], x->ne[1], x->ne[2],
+    };
+    const int64_t nr = ggml_nrows(x);
+    const int     cc = ggml_cuda_info().devices[ctx.device].cc;
+
+    if (GGML_CUDA_CC_IS_AMD(cc) && P.n == GEODESIC_REGS_N) {
+        geodesic_regs_cuda<<<nr, GEODESIC_REGS_NTHREADS, 0, ctx.stream()>>>(P);
+        return;
+    }
+    const int nthreads = P.n >= 1024 ? 512 : (P.n >= 256 ? 256 : 128);
+    geodesic_cuda<<<nr, nthreads, 0, ctx.stream()>>>(P);
 }

@@ -12084,6 +12084,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_olala_mmv(t, 1536, 64));
     }
     test_cases.emplace_back(new test_olala_mmv(GGML_TYPE_Q8_0, 384, 100, { 64, 8, 200 }));
+    test_cases.emplace_back(new test_olala_mmv(GGML_TYPE_Q5_K, 1536, 100, { 1056, 6288 })); // projections of the M layers
     test_cases.emplace_back(new test_olala_tpa_prep(48, 12, 4, 128, 1, 1));   // decode
     test_cases.emplace_back(new test_olala_tpa_prep(48, 12, 4, 128, 4, 4));   // batched decode
     test_cases.emplace_back(new test_olala_tpa_prep(48, 12, 4, 128, 6, 2));   // 3 tokens per sequence (in-batch shift)
@@ -12138,6 +12139,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_olala_moe(GGML_TYPE_Q8_0, 1536, 1, 384, 32, 768, 1536, 6, 2.45f, 6, mix)); // decode as in the model
         test_cases.emplace_back(new test_olala_moe(GGML_TYPE_Q8_0, 1536, 2, 384, 32, 768, 1536, 6, 2.45f, 2, mix)); // 2 tokens
         test_cases.emplace_back(new test_olala_moe(GGML_TYPE_Q8_0, 1536, 8, 384, 32, 768, 1536, 6, 2.45f, 4, mix)); // 8 tokens
+        // the matrix kernels, with a number of experts for which some are not used
+        test_cases.emplace_back(new test_olala_moe(GGML_TYPE_Q8_0, 1536,  17, 384,  32, 768, 1536, 6, 2.45f, 0, mix));
+        test_cases.emplace_back(new test_olala_moe(GGML_TYPE_Q8_0, 1536, 100, 384, 256, 768, 1536, 6, 2.45f, 4, mix));
     }
 
 #if 0
