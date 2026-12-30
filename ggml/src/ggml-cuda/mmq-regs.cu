@@ -5,9 +5,11 @@
 
 // Quantized matrix multiplication for the AMD GPUs that have an int8 dot product but no matrix instructions (RDNA2).
 //
-// A block is a single warp: a lane owns a row of src0 and keeps its weights in registers, without shared memory. The columns
-// of src1 only depend on the block, so the compiler reads them once for the whole warp, into scalar registers.
+// A thread owns a row of src0 and keeps its weights in registers, without shared memory. The columns of src1 only depend on the
+// block, so the compiler reads them once for the whole warp, into scalar registers. The warps of a block share the scalar cache.
 // For GGML_OP_MUL_MAT_ID the columns are sorted by expert and the blocks get the same number of them, whatever the experts.
+
+static constexpr int MMQ_REGS_BLOCK_SIZE = 128; // rows per block
 
 // Columns per read of the weights. More columns take more registers, so fewer blocks run at the same time. It is still better for
 // the experts: a few of them get most of the tokens, and their weights can be in the host memory if the VRAM is full.
@@ -291,13 +293,13 @@ static __device__ __forceinline__ int mmq_regs_find_expert(const int32_t * __res
 }
 
 template <ggml_type type, int max_cols>
-__launch_bounds__(WARP_SIZE, 1)
+__launch_bounds__(MMQ_REGS_BLOCK_SIZE, 1)
 static __global__ void mul_mat_q_regs(
         const char * __restrict__ x, const int * __restrict__ y, const int32_t * __restrict__ ids_dst,
         const int32_t * __restrict__ expert_bounds, float * __restrict__ dst, const int n_blocks, const int nrows_x,
         const int ncols, const int cols_per_block, const int n_experts,
         const int64_t stride_row_x, const int64_t stride_expert_x, const int64_t stride_dst) {
-    const int row = blockIdx.y*WARP_SIZE + threadIdx.x;
+    const int row = blockIdx.y*MMQ_REGS_BLOCK_SIZE + threadIdx.x;
 
     mmq_regs_group g;
     g.n_blocks   = n_blocks;
@@ -342,10 +344,10 @@ static void launch_mul_mat_q_regs(const mmq_args & args, cudaStream_t stream) {
     const int cols_per_block = args.ids_dst ?
         std::max<int64_t>(MMQ_REGS_MIN_COLS, mmq_regs_div_up(args.ncols_y, MMQ_REGS_N_BLOCKS_ID)) : MMQ_REGS_MAX_COLS;
 
-    const dim3 grid(mmq_regs_div_up(args.ncols_y, cols_per_block), mmq_regs_div_up(args.nrows_x, WARP_SIZE), 1);
+    const dim3 grid(mmq_regs_div_up(args.ncols_y, cols_per_block), mmq_regs_div_up(args.nrows_x, MMQ_REGS_BLOCK_SIZE), 1);
 
     const auto launch = [&](auto kernel) {
-        kernel<<<grid, WARP_SIZE, 0, stream>>>
+        kernel<<<grid, MMQ_REGS_BLOCK_SIZE, 0, stream>>>
             (args.x, args.y, args.ids_dst, args.expert_bounds, args.dst, n_blocks, args.nrows_x, args.ncols_y, cols_per_block,
              args.nchannels_x, args.stride_row_x*ts, args.stride_channel_x*ts, args.nrows_dst);
     };

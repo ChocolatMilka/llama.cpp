@@ -394,7 +394,7 @@ void ggml_cuda_op_mamba3_mimo(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 
     cudaStream_t stream = ctx.stream();
 
-    if (ggml_cuda_mamba3_mimo_regs(P, stream)) {
+    if (ggml_cuda_mamba3_mimo_batch(ctx, P) || ggml_cuda_mamba3_mimo_regs(P, stream)) {
         return;
     }
 

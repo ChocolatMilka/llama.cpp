@@ -1,27 +1,14 @@
-#include "mamba3-mimo-common.cuh"
+#include "mamba3-mimo-olala.cuh"
 
 // Variant of the serial kernel of mamba3-mimo.cu for AMD GPUs, with the shape of Olala only.
 //
-// The state stays in registers, spread over the threads of the block: a warp owns NP rows and a lane ND columns.
+// The state stays in registers, spread over the threads of the block.
 // It is kept without the term of the last token, S_t = X_t + gamma_t v_t k_t^T, which leaves one rank R update per token:
 //   X_t     = alpha_t X_(t-1) + (alpha_t gamma_(t-1) + beta_t) v_(t-1) k_(t-1)^T
 //   q_t S_t = q_t X_t + gamma_t (q_t k_t^T) v_t
 // The operands of NT tokens are built in parallel, then the state goes through these tokens in order.
 
 #ifdef GGML_USE_HIP
-
-static constexpr int D_QK  = 128;
-static constexpr int D_V   = 64;
-static constexpr int R     = 4;
-static constexpr int NT    = 4; // tokens per step
-static constexpr int N_ANG = D_QK/4;
-static constexpr int NW    = M3_NTHREADS/WARP_SIZE;
-static constexpr int NP    = D_V/NW;
-static constexpr int ND    = D_QK/WARP_SIZE;
-static constexpr int N_K   = R*D_QK;
-static constexpr int N_V   = R*D_V;
-
-static_assert(NW == 2*R && N_V == M3_NTHREADS && N_ANG == WARP_SIZE && NT*NP == WARP_SIZE, "bad thread layout");
 
 struct m3_regs_shared {
     float k[NT + 1][N_K]; // ring buffer, see m3_regs_slot
@@ -53,23 +40,6 @@ struct m3_regs_step {
 // slot of the token t of the step in the ring buffer, the slot of t = -1 has the last token of the previous step
 static __device__ __forceinline__ int m3_regs_slot(const m3_regs_step & step, const int t) {
     return (step.prev + 1 + t) % (NT + 1);
-}
-
-// sums over the lanes of 2*n different values with a butterfly: returns the sum of x[i] with i = (lane/stride) % (2*n)
-template <int n, int stride = 1>
-static __device__ __forceinline__ float m3_regs_reduce(float * x, const int lane) {
-    if constexpr (n == 0) {
-        return x[0];
-    } else {
-        const bool hi = lane & (n*stride);
-#pragma unroll
-        for (int i = 0; i < n; ++i) {
-            const float keep = hi ? x[i + n] : x[i];
-            const float send = hi ? x[i]     : x[i + n];
-            x[i] = keep + __shfl_xor(send, n*stride, WARP_SIZE);
-        }
-        return m3_regs_reduce<n/2, stride>(x, lane);
-    }
 }
 
 static __device__ __forceinline__ m3_regs_thread m3_regs_init_thread(const m3_params & P) {
@@ -235,7 +205,7 @@ static __device__ __forceinline__ void m3_regs_qk(const m3_regs_thread & th, con
             sums[i] += S.q[t][r*D_QK + d]*S.k[slot][s*D_QK + d];
         }
     }
-    float sum = m3_regs_reduce<N/2>(sums, th.lane);
+    float sum = m3_reduce<N/2>(sums, th.lane);
 #pragma unroll
     for (int n = N; n < WARP_SIZE; n *= 2) {
         sum += __shfl_xor(sum, n, WARP_SIZE);
@@ -246,7 +216,7 @@ static __device__ __forceinline__ void m3_regs_qk(const m3_regs_thread & th, con
     }
 }
 
-// moves the state to the token t, returns the output of this token without the term of its own v and k (see m3_regs_reduce)
+// moves the state to the token t, returns the output of this token without the term of its own v and k (see m3_reduce)
 static __device__ __forceinline__ float m3_regs_update(
         const m3_regs_thread & th, const m3_regs_step & step, const m3_regs_shared & S, const int t, float (&X)[NP][ND], float & gamma) {
     const float   alpha  = S.coefs[t].alpha;
@@ -291,7 +261,7 @@ static __device__ __forceinline__ float m3_regs_update(
             out[ip] += S.out_w[t][r*D_V + th.warp + ip*NW]*sum[r];
         }
     }
-    return m3_regs_reduce<NP/2>(out, th.lane);
+    return m3_reduce<NP/2>(out, th.lane);
 }
 
 // term of the own v and k of the tokens, and D skip
@@ -341,7 +311,7 @@ static __global__ void __launch_bounds__(M3_NTHREADS) __attribute__((amdgpu_num_
         for (int t = 0; t < step.nt; ++t) {
             out[t] = m3_regs_update(th, step, S, t, X, gamma);
         }
-        const float y = m3_regs_reduce<NT/2, NP>(out, th.lane);
+        const float y = m3_reduce<NT/2, NP>(out, th.lane);
         __syncthreads();
         m3_regs_own_term(P, th, step, S);
         __syncthreads();
@@ -357,7 +327,7 @@ static __global__ void __launch_bounds__(M3_NTHREADS) __attribute__((amdgpu_num_
 }
 
 bool ggml_cuda_mamba3_mimo_regs(const m3_params & P, cudaStream_t stream) {
-    if (P.D_qk != D_QK || P.D_v != D_V || P.R != R) {
+    if (!m3_is_olala(P)) {
         return false;
     }
     mamba3_mimo_regs_cuda<<<dim3(P.H, P.n_seqs), M3_NTHREADS, 0, stream>>>(P);
