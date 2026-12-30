@@ -12084,6 +12084,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_olala_mmv(t, 1536, 64));
     }
     test_cases.emplace_back(new test_olala_mmv(GGML_TYPE_Q8_0, 384, 100, { 64, 8, 200 }));
+    test_cases.emplace_back(new test_olala_mmv(GGML_TYPE_Q5_K, 1536, 100, { 1056, 6288 })); // projections of the M layers
     test_cases.emplace_back(new test_olala_tpa_prep(48, 12, 4, 128, 1, 1));   // decode
     test_cases.emplace_back(new test_olala_tpa_prep(48, 12, 4, 128, 4, 4));   // batched decode
     test_cases.emplace_back(new test_olala_tpa_prep(48, 12, 4, 128, 6, 2));   // 3 tokens per sequence (in-batch shift)

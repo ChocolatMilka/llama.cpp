@@ -1,4 +1,5 @@
 #include "mmq-regs.cuh"
+#include "rdna2.cuh"
 
 #include <algorithm>
 #include <cstring>
@@ -7,6 +8,7 @@
 //
 // A thread owns a row of src0 and keeps its weights in registers, without shared memory. The columns of src1 only depend on the
 // block, so the compiler reads them once for the whole warp, into scalar registers. The warps of a block share the scalar cache.
+// Several matrices can be multiplied by the same src1, their rows are then numbered one after the other.
 // For GGML_OP_MUL_MAT_ID the columns are sorted by expert and the blocks get the same number of them, whatever the experts.
 
 static constexpr int MMQ_REGS_BLOCK_SIZE = 128; // rows per block
@@ -18,30 +20,58 @@ static constexpr int MMQ_REGS_MAX_COLS    = 16;
 static constexpr int MMQ_REGS_MAX_COLS_ID = 64;
 
 // GGML_OP_MUL_MAT_ID: number of blocks that share the columns of all the experts
-static constexpr int MMQ_REGS_N_BLOCKS_ID = 24;
+static constexpr int MMQ_REGS_N_BLOCKS_ID = 32;
 
-bool ggml_cuda_mmq_regs_supported(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const int cc) {
-    if (!GGML_CUDA_CC_IS_RDNA2(cc) || src0->ne[3] != 1 || src1->ne[3] != 1) {
-        return false;
-    }
-    if (!ids && (src0->ne[2] != 1 || src1->ne[2] != 1)) {
-        return false;
-    }
+bool ggml_cuda_mmq_regs_supported(const ggml_type type, const int64_t n_values, const int64_t n_tokens, const int cc) {
     // with a few tokens there are not enough blocks to fill the GPU
-    const int64_t n_tokens = ids ? src1->ne[2] : src1->ne[1];
-    if (n_tokens <= MMQ_REGS_MAX_COLS) {
+    if (!GGML_CUDA_CC_IS_RDNA2(cc) || n_tokens <= MMQ_REGS_MAX_COLS) {
         return false;
     }
-    switch (src0->type) {
+    switch (type) {
         case GGML_TYPE_Q4_K:
         case GGML_TYPE_Q5_K:
         case GGML_TYPE_Q6_K:
             return true;
         case GGML_TYPE_Q8_0:
-            return src0->ne[0] % QK8_1_MMQ == 0;
+            return n_values % QK8_1_MMQ == 0;
         default:
             return false;
     }
+}
+
+bool ggml_cuda_mmq_regs_supported(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const int cc) {
+    if (src0->ne[3] != 1 || src1->ne[3] != 1) {
+        return false;
+    }
+    if (!ids && (src0->ne[2] != 1 || src1->ne[2] != 1)) {
+        return false;
+    }
+    return ggml_cuda_mmq_regs_supported(src0->type, src0->ne[0], ids ? src1->ne[2] : src1->ne[1], cc);
+}
+
+size_t ggml_cuda_mmq_regs_src1_size(const int64_t n_values, const int64_t n_cols) {
+    return n_cols*GGML_PAD(n_values, MATRIX_ROW_PADDING)/QK8_1*sizeof(block_q8_1) + MMQ_REGS_SRC1_PADDING;
+}
+
+mmq_regs_dst ggml_cuda_mmq_regs_quantized_dst(void * data, const int64_t n_cols, const ggml_type type_weights) {
+    const mmq_q8_1_ds_layout layout = mmq_get_q8_1_ds_layout(type_weights);
+    GGML_ASSERT(layout == MMQ_Q8_1_DS_LAYOUT_D4 || layout == MMQ_Q8_1_DS_LAYOUT_BS4);
+
+    mmq_regs_dst dst;
+    dst.data     = data;
+    dst.stride   = n_cols;
+    dst.with_sum = layout == MMQ_Q8_1_DS_LAYOUT_BS4;
+    return dst;
+}
+
+mmq_regs_dst & mmq_regs_args::add_part(const ggml_tensor * weights) {
+    GGML_ASSERT(n_parts < MMQ_REGS_MAX_PARTS && weights->type == type && weights->ne[0] == n_values);
+    mmq_regs_part & part = parts[n_parts++];
+    part.x             = (const char *) weights->data;
+    part.stride_row    = weights->nb[1];
+    part.stride_expert = weights->nb[2];
+    part.n_rows        = weights->ne[1];
+    return part.dst;
 }
 
 #ifdef GGML_USE_HIP
@@ -206,21 +236,111 @@ template <> struct mmq_regs_block<GGML_TYPE_Q8_0> {
     }
 };
 
-// a row of src0 times a group of columns of src1
+// f32 products of a row
+template <int max_cols>
+static __device__ __forceinline__ void mmq_regs_write_f32(
+        const mmq_regs_dst & dst, const int row, const int col, const int n_cols, const float (&sum)[max_cols]) {
+#pragma unroll
+    for (int j = 0; j < max_cols; ++j) {
+        if (j < n_cols) {
+            float * ptr = (float *) dst.data + (dst.ids ? dst.ids[col + j] : col + j)*dst.stride + row;
+            *ptr = dst.add ? *ptr + sum[j] : sum[j];
+        }
+    }
+}
+
+template <int mask = WARP_SIZE/2>
+static __device__ __forceinline__ float mmq_regs_warp_max(float x) {
+    x = fmaxf(x, rdna2_shfl_xor<mask>(x));
+    if constexpr (mask > 1) {
+        x = mmq_regs_warp_max<mask/2>(x);
+    }
+    return x;
+}
+
+template <int mask = WARP_SIZE/2>
+static __device__ __forceinline__ float mmq_regs_warp_sum(float x) {
+    x += rdna2_shfl_xor<mask>(x);
+    if constexpr (mask > 1) {
+        x = mmq_regs_warp_sum<mask/2>(x);
+    }
+    return x;
+}
+
+// quantized products of a warp with one column, its rows are a block_q8_1
+static __device__ __forceinline__ void mmq_regs_write_q8_1_col(const mmq_regs_dst & dst, const int row, const int col, const float product) {
+    static_assert(QK8_1 == WARP_SIZE, "a warp has to write a whole block");
+
+    const float relu = fmaxf(product, 0.0f);
+    const float v    = dst.relu_sqr ? relu*relu : product;
+    const float amax = mmq_regs_warp_max(fabsf(v));
+
+    // same operations as in quantize_mmq_q8_1
+    int8_t   q;
+    uint32_t scale;
+    if (dst.with_sum) {
+        q = roundf(v*q8_1_mmq_set_bs_scale(amax, scale));
+        q8_1_mmq_set_bs_sum((int) mmq_regs_warp_sum(q), scale); // small integers, the sum is exact
+    } else {
+        const float d_inv = 127.0f/amax;
+        q     = roundf(v*d_inv);
+        scale = __float_as_uint(1.0f/d_inv);
+    }
+
+    const int lane = row % QK8_1;
+    for (int i = 0; i < dst.n_ids; ++i) {
+        const int    dst_col = dst.ids ? dst.ids[col*dst.n_ids + i] : col;
+        block_q8_1 * block   = (block_q8_1 *) dst.data + (row/QK8_1)*dst.stride + dst_col;
+        block->qs[lane] = q;
+        if (lane == 0) {
+            memcpy(&block->ds, &scale, sizeof(scale));
+        }
+    }
+}
+
+// Recursive: the compiler does not unroll such a long loop, and an index that is not constant puts the sums in the scratch memory.
+template <int j = 0, int max_cols>
+static __device__ __forceinline__ void mmq_regs_write_q8_1(
+        const mmq_regs_dst & dst, const int row, const int col, const int n_cols, const float (&sum)[max_cols]) {
+    if constexpr (j < max_cols) {
+        if (j < n_cols) {
+            mmq_regs_write_q8_1_col(dst, row, col + j, sum[j]);
+            mmq_regs_write_q8_1<j + 1>(dst, row, col, n_cols, sum);
+        }
+    }
+}
+
+// a row of weights times a group of columns of src1
 struct mmq_regs_group {
     const char       * x;
     mmq_regs_const_ptr y;
-    const int32_t    * ids_dst; // nullptr: the columns of dst are in the same order
-    float            * dst;
+    int                col;
     int                n_cols;
     int                n_blocks;
     int64_t            stride_y; // between the sub-blocks of a column
-    int64_t            stride_dst;
-    bool               write;    // false for the lanes after the last row
 };
 
-template <ggml_type type, int max_cols>
-static __device__ __forceinline__ void mmq_regs_mul_group(const mmq_regs_group & g) {
+// Part that contains a row, which becomes a row of this part. False after the last row.
+// Unrolled: with a variable index, the parameters would be copied to the scratch memory.
+template <typename F>
+static __device__ __forceinline__ bool mmq_regs_find_part(const mmq_regs_args & args, int & row, const F & select) {
+    bool found = false;
+#pragma unroll
+    for (int i = 0; i < MMQ_REGS_MAX_PARTS; ++i) {
+        if (i < args.n_parts && !found) {
+            found = row < args.parts[i].n_rows;
+            if (found) {
+                select(args.parts[i]);
+            } else {
+                row -= args.parts[i].n_rows;
+            }
+        }
+    }
+    return found;
+}
+
+template <ggml_type type, bool quantize_dst, int max_cols>
+static __device__ __forceinline__ void mmq_regs_mul_group(const mmq_regs_args & args, const mmq_regs_group & g, const int row) {
     using block_t = mmq_regs_block<type>;
     constexpr int n_sub_blocks = block_t::n_values/QK8_1;
 
@@ -246,14 +366,16 @@ static __device__ __forceinline__ void mmq_regs_mul_group(const mmq_regs_group &
         }
     }
 
-    if (!g.write) {
+    // only read now, to not keep it in registers during the products
+    int          dst_row = rdna2_hide(row);
+    mmq_regs_dst dst;
+    if (!mmq_regs_find_part(args, dst_row, [&](const mmq_regs_part & part) { dst = part.dst; })) {
         return;
     }
-#pragma unroll
-    for (int j = 0; j < max_cols; ++j) {
-        if (j < g.n_cols) {
-            g.dst[(g.ids_dst ? g.ids_dst[j] : j)*g.stride_dst] = sum[j];
-        }
+    if constexpr (quantize_dst) {
+        mmq_regs_write_q8_1(dst, dst_row, g.col, g.n_cols, sum);
+    } else {
+        mmq_regs_write_f32(dst, dst_row, g.col, g.n_cols, sum);
     }
 }
 
@@ -266,16 +388,16 @@ static_assert((MMQ_REGS_MAX_COLS_ID - mmq_regs_next_cols(MMQ_REGS_MAX_COLS_ID))*
               "MMQ_REGS_SRC1_PADDING is too small");
 
 // with the smallest number of columns that is enough
-template <ggml_type type, int max_cols>
-static __device__ __forceinline__ void mmq_regs_mul_group_switch(const mmq_regs_group & g) {
+template <ggml_type type, bool quantize_dst, int max_cols>
+static __device__ __forceinline__ void mmq_regs_mul_group_switch(const mmq_regs_args & args, const mmq_regs_group & g, const int row) {
     if constexpr (max_cols > MMQ_REGS_MIN_COLS) {
         constexpr int next_cols = mmq_regs_next_cols(max_cols);
         if (g.n_cols <= next_cols) {
-            mmq_regs_mul_group_switch<type, next_cols>(g);
+            mmq_regs_mul_group_switch<type, quantize_dst, next_cols>(args, g, row);
             return;
         }
     }
-    mmq_regs_mul_group<type, max_cols>(g);
+    mmq_regs_mul_group<type, quantize_dst, max_cols>(args, g, row);
 }
 
 // last expert that starts at or before this column
@@ -292,74 +414,70 @@ static __device__ __forceinline__ int mmq_regs_find_expert(const int32_t * __res
     return lo;
 }
 
-template <ggml_type type, int max_cols>
+template <ggml_type type, bool quantize_dst, bool has_experts>
 __launch_bounds__(MMQ_REGS_BLOCK_SIZE, 1)
-static __global__ void mul_mat_q_regs(
-        const char * __restrict__ x, const int * __restrict__ y, const int32_t * __restrict__ ids_dst,
-        const int32_t * __restrict__ expert_bounds, float * __restrict__ dst, const int n_blocks, const int nrows_x,
-        const int ncols, const int cols_per_block, const int n_experts,
-        const int64_t stride_row_x, const int64_t stride_expert_x, const int64_t stride_dst) {
+static __global__ void mul_mat_q_regs(const mmq_regs_args args) {
+    constexpr int max_cols = has_experts ? MMQ_REGS_MAX_COLS_ID : MMQ_REGS_MAX_COLS;
+
     const int row = blockIdx.y*MMQ_REGS_BLOCK_SIZE + threadIdx.x;
 
+    const char * x        = args.parts[0].x; // for the lanes after the last row
+    int          part_row = row;
+    mmq_regs_find_part(args, part_row, [&](const mmq_regs_part & part) { x = part.x + part_row*part.stride_row; });
+
     mmq_regs_group g;
-    g.n_blocks   = n_blocks;
-    g.stride_y   = (int64_t) ncols*MMQ_REGS_NY;
-    g.stride_dst = stride_dst;
-    g.write      = row < nrows_x;
+    g.n_blocks = args.n_values/mmq_regs_block<type>::n_values;
+    g.stride_y = (int64_t) args.n_cols*MMQ_REGS_NY;
 
-    x += min(row, nrows_x - 1)*stride_row_x;
-
-    int       col      = blockIdx.x*cols_per_block;
-    const int col_stop = min(col + cols_per_block, ncols);
-    int       expert   = ids_dst ? mmq_regs_find_expert(expert_bounds, n_experts, col) : 0;
+    int       col      = blockIdx.x*args.cols_per_block;
+    const int col_stop = min(col + args.cols_per_block, args.n_cols);
+    int       expert   = has_experts ? mmq_regs_find_expert(args.expert_bounds, args.n_experts, col) : 0;
 
     while (col < col_stop) {
+        g.col    = col;
         g.n_cols = min(col_stop - col, max_cols);
-        if (ids_dst) {
-            while (expert_bounds[expert + 1] <= col) {
+        if constexpr (has_experts) {
+            while (args.expert_bounds[expert + 1] <= col) {
                 expert++;
             }
-            g.n_cols = min(g.n_cols, expert_bounds[expert + 1] - col);
+            g.n_cols = min(g.n_cols, args.expert_bounds[expert + 1] - col);
         }
+        g.x = has_experts ? x + expert*args.parts[0].stride_expert : x;
+        g.y = (mmq_regs_const_ptr) (args.y + (int64_t) col*MMQ_REGS_NY);
 
-        g.x       = x + expert*stride_expert_x;
-        g.y       = (mmq_regs_const_ptr) (y + (int64_t) col*MMQ_REGS_NY);
-        g.ids_dst = ids_dst ? ids_dst + col : nullptr;
-        g.dst     = dst + row + (ids_dst ? 0 : col*stride_dst);
-
-        mmq_regs_mul_group_switch<type, max_cols>(g);
+        mmq_regs_mul_group_switch<type, quantize_dst, max_cols>(args, g, row);
         col += g.n_cols;
     }
 }
 
-static int64_t mmq_regs_div_up(const int64_t a, const int64_t b) {
+static int mmq_regs_div_up(const int a, const int b) {
     return (a + b - 1)/b;
 }
 
 template <ggml_type type>
-static void launch_mul_mat_q_regs(const mmq_args & args, cudaStream_t stream) {
-    const size_t ts       = ggml_type_size(type);
-    const int    n_blocks = args.ncols_x/mmq_regs_block<type>::n_values;
+static void launch_mul_mat_q_regs(mmq_regs_args args, cudaStream_t stream) {
+    const bool has_experts = args.expert_bounds != nullptr;
+    GGML_ASSERT(!has_experts || args.n_parts == 1);
 
-    const int cols_per_block = args.ids_dst ?
-        std::max<int64_t>(MMQ_REGS_MIN_COLS, mmq_regs_div_up(args.ncols_y, MMQ_REGS_N_BLOCKS_ID)) : MMQ_REGS_MAX_COLS;
+    int n_rows = 0;
+    for (int i = 0; i < args.n_parts; ++i) {
+        GGML_ASSERT(!args.quantize_dst || args.parts[i].n_rows % QK8_1 == 0);
+        n_rows += args.parts[i].n_rows;
+    }
+    args.cols_per_block = has_experts ?
+        std::max(MMQ_REGS_MIN_COLS, mmq_regs_div_up(args.n_cols, MMQ_REGS_N_BLOCKS_ID)) : MMQ_REGS_MAX_COLS;
 
-    const dim3 grid(mmq_regs_div_up(args.ncols_y, cols_per_block), mmq_regs_div_up(args.nrows_x, MMQ_REGS_BLOCK_SIZE), 1);
-
-    const auto launch = [&](auto kernel) {
-        kernel<<<grid, MMQ_REGS_BLOCK_SIZE, 0, stream>>>
-            (args.x, args.y, args.ids_dst, args.expert_bounds, args.dst, n_blocks, args.nrows_x, args.ncols_y, cols_per_block,
-             args.nchannels_x, args.stride_row_x*ts, args.stride_channel_x*ts, args.nrows_dst);
-    };
-    if (args.ids_dst) {
-        launch(mul_mat_q_regs<type, MMQ_REGS_MAX_COLS_ID>);
+    const dim3 grid(mmq_regs_div_up(args.n_cols, args.cols_per_block), mmq_regs_div_up(n_rows, MMQ_REGS_BLOCK_SIZE), 1);
+    const auto launch = [&](auto kernel) { kernel<<<grid, MMQ_REGS_BLOCK_SIZE, 0, stream>>>(args); };
+    if (args.quantize_dst) {
+        has_experts ? launch(mul_mat_q_regs<type, true,  true>) : launch(mul_mat_q_regs<type, true,  false>);
     } else {
-        launch(mul_mat_q_regs<type, MMQ_REGS_MAX_COLS>);
+        has_experts ? launch(mul_mat_q_regs<type, false, true>) : launch(mul_mat_q_regs<type, false, false>);
     }
 }
 
-void ggml_cuda_mul_mat_q_regs(const mmq_args & args, cudaStream_t stream) {
-    switch (args.type_x) {
+void ggml_cuda_mmq_regs(const mmq_regs_args & args, cudaStream_t stream) {
+    switch (args.type) {
         case GGML_TYPE_Q4_K: launch_mul_mat_q_regs<GGML_TYPE_Q4_K>(args, stream); break;
         case GGML_TYPE_Q5_K: launch_mul_mat_q_regs<GGML_TYPE_Q5_K>(args, stream); break;
         case GGML_TYPE_Q6_K: launch_mul_mat_q_regs<GGML_TYPE_Q6_K>(args, stream); break;
@@ -370,8 +488,32 @@ void ggml_cuda_mul_mat_q_regs(const mmq_args & args, cudaStream_t stream) {
 
 #else
 
-void ggml_cuda_mul_mat_q_regs(const mmq_args &, cudaStream_t) {
+void ggml_cuda_mmq_regs(const mmq_regs_args &, cudaStream_t) {
     GGML_ABORT("fatal error");
 }
 
 #endif // GGML_USE_HIP
+
+void ggml_cuda_mul_mat_q_regs(const mmq_args & args, cudaStream_t stream) {
+    const size_t ts = ggml_type_size(args.type_x);
+
+    mmq_regs_args regs;
+    regs.type          = args.type_x;
+    regs.y             = args.y;
+    regs.n_values      = args.ncols_x;
+    regs.n_cols        = args.ncols_y;
+    regs.expert_bounds = args.expert_bounds;
+    regs.n_experts     = args.nchannels_x;
+
+    regs.n_parts = 1;
+    mmq_regs_part & part = regs.parts[0];
+    part.x             = args.x;
+    part.stride_row    = args.stride_row_x*ts;
+    part.stride_expert = args.stride_channel_x*ts;
+    part.n_rows        = args.nrows_x;
+    part.dst.data      = args.dst;
+    part.dst.stride    = args.nrows_dst;
+    part.dst.ids       = args.ids_dst;
+
+    ggml_cuda_mmq_regs(regs, stream);
+}

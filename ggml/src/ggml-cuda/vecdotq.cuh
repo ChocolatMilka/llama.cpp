@@ -600,6 +600,18 @@ static __device__ __forceinline__ float2 q8_1_mmq_get_bs(const half2 & ds) {
     return make_float2(d, d*(float) (int16_t) (bits & 0xFFFFu));
 }
 
+// The reverse: the scale is rounded up to bf16 so that |q| <= 127, the sum of the quantized values is added afterwards.
+// amax is the largest absolute value, returns the inverse of the scale.
+static __device__ __forceinline__ float q8_1_mmq_set_bs_scale(const float amax, uint32_t & bs) {
+    const float d0 = amax / 127.0f;
+    bs = (*(const uint32_t *) &d0 + 0xFFFFu) & 0xFFFF0000u;
+    return amax > 0.0f ? 1.0f / *(const float *) &bs : 0.0f;
+}
+
+static __device__ __forceinline__ void q8_1_mmq_set_bs_sum(const int sum, uint32_t & bs) {
+    bs |= (uint32_t) (uint16_t) (int16_t) sum;
+}
+
 // contiguous v/x + u/y values
 static __device__ __forceinline__ float vec_dot_q5_K_q8_1_impl_mmq(
     const int * __restrict__ v, const int * __restrict__ u, const uint8_t * __restrict__ sc,
