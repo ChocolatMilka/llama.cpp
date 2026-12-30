@@ -6,7 +6,7 @@
 >
 > The `cuda-olala-amd` branch makes Olala faster on AMD GPUs (HIP): fewer slow BLAS fallbacks and the Mamba-3 state kept
 > in registers, and a matmul kernel for RDNA2. An RX 6700 XT (Q5_K_M, Windows) processes prompts at about 4600 t/s and
-> generates at about 150 t/s. The changes to the shared kernels are not tested on NVIDIA GPUs.
+> generates at about 170 t/s. The changes to the shared kernels are not tested on NVIDIA GPUs.
 
 # llama.cpp
 

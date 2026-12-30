@@ -16,61 +16,61 @@ static __device__ __forceinline__ int warp_index(const int first_block = 0) {
     return (blockIdx.x - first_block)*OLALA_N_WARPS + threadIdx.x/WARP_SIZE;
 }
 
+template <int n_tokens>
 static __global__ void olala_moe_inputs(
         const float * __restrict__ x, const olala_matrix W_latent_down, const olala_matrix W_router, const olala_matrix W_shared_up,
-        float * __restrict__ latent, float * __restrict__ logits, float * __restrict__ shared_up, const int n_tokens) {
+        float * __restrict__ latent, float * __restrict__ logits, float * __restrict__ shared_up) {
     const int n_rows = W_shared_up.n_rows + W_latent_down.n_rows + W_router.n_rows;
-    const int tok    = warp_index() / n_rows;
-    int       row    = warp_index() % n_rows;
-    if (tok >= n_tokens) {
+    int       row    = warp_index();
+    if (row >= n_rows) {
         return;
     }
 
     const char * w;
     float      * dst;
+    int          stride; // between the tokens in dst
     ggml_type    type;
     if (row < W_shared_up.n_rows) {
-        type = W_shared_up.type;
-        w    = W_shared_up.row(row);
-        dst  = shared_up + tok*W_shared_up.n_rows + row;
+        type   = W_shared_up.type;
+        w      = W_shared_up.row(row);
+        dst    = shared_up + row;
+        stride = W_shared_up.n_rows;
     } else if ((row -= W_shared_up.n_rows) < W_latent_down.n_rows) {
-        type = W_latent_down.type;
-        w    = W_latent_down.row(row);
-        dst  = latent + tok*W_latent_down.n_rows + row;
+        type   = W_latent_down.type;
+        w      = W_latent_down.row(row);
+        dst    = latent + row;
+        stride = W_latent_down.n_rows;
     } else {
-        row -= W_latent_down.n_rows;
-        type = W_router.type;
-        w    = W_router.row(row);
-        dst  = logits + tok*W_router.n_rows + row;
+        row   -= W_latent_down.n_rows;
+        type   = W_router.type;
+        w      = W_router.row(row);
+        dst    = logits + row;
+        stride = W_router.n_rows;
     }
 
-    const int   n_embd = W_router.n_cols;
-    const float sum    = olala_row_dot(type, w, x + tok*n_embd, n_embd);
-    if (olala_is_first_lane()) {
-        *dst = sum;
-    }
+    float sums[n_tokens];
+    olala_row_dot(type, w, x, W_router.n_cols, sums);
+    olala_store_tokens(dst, stride, sums);
 }
 
 // one block per token for the selection, then the rows of the shared expert
+template <int n_tokens>
 static __global__ void olala_moe_select_and_shared(
         const float * __restrict__ logits, const float * __restrict__ bias, const float * __restrict__ shared_up, const olala_matrix W_shared_down,
         int * __restrict__ ids, float * __restrict__ weights, float * __restrict__ shared,
-        const int n_tokens, const int n_expert, const int n_used, const float scale) {
+        const int n_expert, const int n_used, const float scale) {
     if ((int) blockIdx.x < n_tokens) {
         const int tok = blockIdx.x;
         olala_moe_select(logits + tok*n_expert, bias, n_expert, n_used, scale, ids + tok*n_used, weights + tok*n_used);
         return;
     }
-    const int tok = warp_index(n_tokens) / W_shared_down.n_rows;
-    const int row = warp_index(n_tokens) % W_shared_down.n_rows;
-    if (tok >= n_tokens) {
+    const int row = warp_index(n_tokens);
+    if (row >= W_shared_down.n_rows) {
         return;
     }
-    const float sum = olala_row_dot</*relu_sqr =*/ true>(
-        W_shared_down.type, W_shared_down.row(row), shared_up + tok*W_shared_down.n_cols, W_shared_down.n_cols);
-    if (olala_is_first_lane()) {
-        shared[tok*W_shared_down.n_rows + row] = sum;
-    }
+    float sums[n_tokens];
+    olala_row_dot</*relu_sqr =*/ true>(W_shared_down.type, W_shared_down.row(row), shared_up, W_shared_down.n_cols, sums);
+    olala_store_tokens(shared + row, W_shared_down.n_rows, sums);
 }
 
 static __global__ void olala_moe_up(
@@ -111,17 +111,20 @@ static __global__ void olala_moe_down(
     }
 }
 
+template <int n_tokens>
 static __global__ void olala_moe_output(
-        const float * __restrict__ routed, const float * __restrict__ shared, const olala_matrix W_latent_up, float * __restrict__ dst, const int n_tokens) {
-    const int tok = warp_index() / W_latent_up.n_rows;
-    const int row = warp_index() % W_latent_up.n_rows;
-    if (tok >= n_tokens) {
+        const float * __restrict__ routed, const float * __restrict__ shared, const olala_matrix W_latent_up, float * __restrict__ dst) {
+    const int row = warp_index();
+    if (row >= W_latent_up.n_rows) {
         return;
     }
-    const float sum = olala_row_dot(W_latent_up.type, W_latent_up.row(row), routed + tok*W_latent_up.n_cols, W_latent_up.n_cols);
-    if (olala_is_first_lane()) {
-        dst[tok*W_latent_up.n_rows + row] = sum + shared[tok*W_latent_up.n_rows + row];
+    float sums[n_tokens];
+    olala_row_dot(W_latent_up.type, W_latent_up.row(row), routed, W_latent_up.n_cols, sums);
+#pragma unroll
+    for (int t = 0; t < n_tokens; ++t) {
+        sums[t] += shared[t*W_latent_up.n_rows + row];
     }
+    olala_store_tokens(dst + row, W_latent_up.n_rows, sums);
 }
 
 bool ggml_cuda_olala_moe_supported(const int cc, const ggml_tensor * op) {
@@ -175,11 +178,13 @@ void ggml_cuda_op_olala_moe(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     const cudaStream_t stream = ctx.stream();
     const auto n_blocks = [](const int n_warps) { return (n_warps + OLALA_N_WARPS - 1)/OLALA_N_WARPS; };
 
-    olala_moe_inputs<<<n_blocks(n_tokens*(W_shared_up.n_rows + W_latent_down.n_rows + n_expert)), OLALA_N_THREADS, 0, stream>>>(
-        (const float *) x->data, W_latent_down, W_router, W_shared_up, latent.get(), logits.get(), shared_up.get(), n_tokens);
+    olala_launch_n_tokens(n_tokens, [&](const auto n) {
+        olala_moe_inputs<n><<<n_blocks(W_shared_up.n_rows + W_latent_down.n_rows + n_expert), OLALA_N_THREADS, 0, stream>>>(
+            (const float *) x->data, W_latent_down, W_router, W_shared_up, latent.get(), logits.get(), shared_up.get());
 
-    olala_moe_select_and_shared<<<n_tokens + n_blocks(n_tokens*W_shared_down.n_rows), OLALA_N_THREADS, 0, stream>>>(
-        logits.get(), bias, shared_up.get(), W_shared_down, ids.get(), weights.get(), shared.get(), n_tokens, n_expert, n_used, scale);
+        olala_moe_select_and_shared<n><<<n + n_blocks(W_shared_down.n_rows), OLALA_N_THREADS, 0, stream>>>(
+            logits.get(), bias, shared_up.get(), W_shared_down, ids.get(), weights.get(), shared.get(), n_expert, n_used, scale);
+    });
 
     olala_moe_up<<<n_blocks(n_tokens*n_used*W_up.n_rows), OLALA_N_THREADS, 0, stream>>>(
         latent.get(), ids.get(), W_up, up.get(), n_tokens, n_used);
@@ -187,8 +192,10 @@ void ggml_cuda_op_olala_moe(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     olala_moe_down<<<dim3(W_down.n_rows, n_tokens), n_used*WARP_SIZE, 0, stream>>>(
         up.get(), ids.get(), weights.get(), W_down, routed.get(), n_used);
 
-    olala_moe_output<<<n_blocks(n_tokens*W_latent_up.n_rows), OLALA_N_THREADS, 0, stream>>>(
-        routed.get(), shared.get(), W_latent_up, (float *) dst->data, n_tokens);
+    olala_launch_n_tokens(n_tokens, [&](const auto n) {
+        olala_moe_output<n><<<n_blocks(W_latent_up.n_rows), OLALA_N_THREADS, 0, stream>>>(
+            routed.get(), shared.get(), W_latent_up, (float *) dst->data);
+    });
 
     CUDA_CHECK(cudaGetLastError());
 }

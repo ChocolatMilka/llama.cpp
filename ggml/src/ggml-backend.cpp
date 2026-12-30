@@ -961,6 +961,9 @@ struct ggml_backend_sched {
     int n_graph_inputs;
     int graph_inputs_capacity;
 
+    // host copies of the split inputs that are being uploaded
+    ggml_backend_buffer_t staging[GGML_SCHED_MAX_BACKENDS];
+
     struct ggml_context * ctx;
 
     ggml_backend_sched_eval_callback callback_eval;
@@ -1799,6 +1802,28 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
     return true;
 }
 
+static bool ggml_backend_sched_is_staged_input(const struct ggml_tensor * input) {
+    return ggml_backend_buffer_get_usage(input->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS && ggml_backend_buffer_is_host(input->buffer);
+}
+
+// host memory for the staged inputs of the split, its previous uploads must be finished
+static char * ggml_backend_sched_get_staging(ggml_backend_sched_t sched, const struct ggml_backend_sched_split * split) {
+    size_t size = 0;
+    for (int i = 0; i < split->n_inputs; i++) {
+        if (ggml_backend_sched_is_staged_input(split->inputs[i])) {
+            size += GGML_PAD(ggml_nbytes(split->inputs[i]), GGML_MEM_ALIGN);
+        }
+    }
+    ggml_backend_buffer_t & buffer = sched->staging[split->backend_id];
+    if (buffer == NULL || ggml_backend_buffer_get_size(buffer) < size) {
+        ggml_backend_buffer_free(buffer);
+        ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(sched->backends[split->backend_id]->device);
+        buffer = ggml_backend_buft_alloc_buffer(buft ? buft : ggml_backend_cpu_buffer_type(), size);
+        GGML_ASSERT(buffer != NULL);
+    }
+    return (char *) ggml_backend_buffer_get_base(buffer);
+}
+
 static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
     struct ggml_backend_sched_split * splits = sched->splits;
@@ -1824,9 +1849,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         }
 
-        // without events, the copies from host buffers are queued together and waited for once
-        const bool queue_inputs = split_backend->iface.set_tensor_async != NULL && sched->events[split_backend_id][sched->cur_copy] == NULL;
-        bool inputs_queued = false;
+        // without events, the inputs in host buffers are uploaded from a copy: they can be overwritten without waiting
+        const bool stage_inputs = split_backend->iface.set_tensor_async != NULL && sched->events[split_backend_id][sched->cur_copy] == NULL;
+        char * staging = NULL;
 
         // copy the input tensors to the split backend
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
@@ -1834,14 +1859,15 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             struct ggml_tensor * input = split->inputs[input_id];
             struct ggml_tensor * input_cpy = tensor_copy(input, split_backend_id, sched->cur_copy);
 
-            const bool input_is_weight = ggml_backend_buffer_get_usage(input->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
-            if (queue_inputs && !input_is_weight && ggml_backend_buffer_is_host(input->buffer)) {
-                if (!inputs_queued) {
+            if (stage_inputs && ggml_backend_sched_is_staged_input(input)) {
+                if (staging == NULL) {
                     ggml_backend_synchronize(split_backend);
-                    inputs_queued = true;
+                    staging = ggml_backend_sched_get_staging(sched, split);
                 }
                 ggml_backend_synchronize(input_backend);
-                ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, ggml_nbytes(input));
+                memcpy(staging, input->data, ggml_nbytes(input));
+                ggml_backend_tensor_set_async(split_backend, input_cpy, staging, 0, ggml_nbytes(input));
+                staging += GGML_PAD(ggml_nbytes(input), GGML_MEM_ALIGN);
             } else if (input->flags & GGML_TENSOR_FLAG_INPUT) {
                 // inputs from the user must be copied immediately to prevent the user overwriting the data before the copy is done
                 if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
@@ -1961,11 +1987,6 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                     }
                 }
             }
-        }
-
-        if (inputs_queued) {
-            // the inputs can be overwritten after this
-            ggml_backend_synchronize(split_backend);
         }
 
         if (!sched->callback_eval) {
@@ -2098,6 +2119,7 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
         for (int c = 0; c < sched->n_copies; c++) {
             ggml_backend_event_free(sched->events[b][c]);
         }
+        ggml_backend_buffer_free(sched->staging[b]);
     }
     ggml_gallocr_free(sched->galloc);
     ggml_free(sched->ctx);
